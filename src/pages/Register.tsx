@@ -2,6 +2,7 @@
 import React, { useState } from 'react';
 import axios from 'axios';
 import { useNavigate, Link } from 'react-router-dom';
+import { getApiBase } from '../utils/apiBase';
 
 export function Register() {
   const [formData, setFormData] = useState({
@@ -14,7 +15,7 @@ export function Register() {
   const [isLoading, setIsLoading] = useState(false);
   const navigate = useNavigate();
 
-  const API_URL = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '');
+  const API_URL = getApiBase();
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });

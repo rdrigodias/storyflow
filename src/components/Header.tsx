@@ -1,10 +1,13 @@
 import React from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { LogOut, Video, User, CheckCircle, Clock, Key } from 'lucide-react';
+import { Home, LogOut, Video, User, CheckCircle, Clock, Key } from 'lucide-react';
 
 interface HeaderProps {
+    onGoHub?: () => void;
     onOpenSettings?: () => void;
+    onOpenAccount?: () => void;
+    onOpenApiKeys?: () => void;
 }
 
 const PLAN_LABELS: Record<string, string> = {
@@ -14,7 +17,7 @@ const PLAN_LABELS: Record<string, string> = {
     'PLAN_1_YEAR': 'ANUAL'
 };
 
-export function Header({ onOpenSettings }: HeaderProps) {
+export function Header({ onGoHub, onOpenSettings, onOpenAccount, onOpenApiKeys }: HeaderProps) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
@@ -37,6 +40,11 @@ export function Header({ onOpenSettings }: HeaderProps) {
   const daysRemaining = getDaysRemaining();
   const planLabel = user?.plan ? (PLAN_LABELS[user.plan] || 'MENSAL') : 'INATIVO';
   const roleLabel = user?.role === 'ADMIN' ? 'Administrador' : 'Editor';
+  const displayName = [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim()
+    || user?.name
+    || user?.email?.split('@')[0]
+    || 'Usuário';
+  const settingsHandler = onOpenApiKeys || onOpenSettings || onOpenAccount;
 
   return (
     <header className="bg-gray-900 border-b border-gray-800 sticky top-0 z-50">
@@ -74,9 +82,9 @@ export function Header({ onOpenSettings }: HeaderProps) {
 
             <div className="flex items-center gap-3 pl-3 border-l border-gray-800">
                 
-                {onOpenSettings && (
+                {settingsHandler && (
                     <button 
-                        onClick={onOpenSettings}
+                        onClick={settingsHandler}
                         className="p-2 bg-indigo-500/10 hover:bg-indigo-500/20 rounded-lg text-indigo-400 transition-colors border border-indigo-500/20"
                         title="Configurar API Key"
                     >
@@ -84,13 +92,35 @@ export function Header({ onOpenSettings }: HeaderProps) {
                     </button>
                 )}
 
+                {onGoHub && (
+                    <button
+                        type="button"
+                        onClick={onGoHub}
+                        className="px-2.5 py-2 bg-cyan-500/10 hover:bg-cyan-500/20 rounded-lg text-cyan-300 transition-colors border border-cyan-500/25 inline-flex items-center gap-1.5"
+                        title="Voltar ao Hub (Shift+H)"
+                    >
+                        <Home className="w-4 h-4" />
+                        <span className="hidden lg:inline text-xs font-semibold">Hub</span>
+                    </button>
+                )}
+
                 <div className="text-right hidden sm:block">
-                    <p className="text-sm font-bold text-white leading-none">{user?.name || user?.email?.split('@')[0] || 'Usuário'}</p>
+                    <p className="text-sm font-bold text-white leading-none">{displayName}</p>
                     <p className="text-xs text-indigo-400 font-medium">{roleLabel}</p>
                 </div>
-                <div className="w-9 h-9 bg-gray-700 rounded-full flex items-center justify-center border border-gray-600">
-                    <User className="w-5 h-5 text-gray-300" />
-                </div>
+                <button
+                    type="button"
+                    onClick={onOpenAccount}
+                    className="w-9 h-9 bg-gray-700 rounded-full flex items-center justify-center border border-gray-600 overflow-hidden disabled:cursor-default"
+                    disabled={!onOpenAccount}
+                    title="Minha Conta"
+                >
+                    {user?.avatarUrl ? (
+                        <img src={user.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
+                    ) : (
+                        <User className="w-5 h-5 text-gray-300" />
+                    )}
+                </button>
                 <button 
                     onClick={handleLogout}
                     className="p-2 hover:bg-red-500/10 rounded-lg group transition-all"

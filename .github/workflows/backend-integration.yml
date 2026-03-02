@@ -28,7 +28,7 @@ jobs:
         working-directory: backend
 
     env:
-      DATABASE_URL: postgresql://user:password@localhost:5432/storyflow?schema=public
+      DATABASE_URL: postgresql://user:password@localhost:5432/storyflow?schema=integration_tests
       JWT_SECRET: ci-jwt-secret
 
     steps:

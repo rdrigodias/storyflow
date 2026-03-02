@@ -1,10 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useUI } from '../context/UIContext';
+import { getApiBase } from '../utils/apiBase';
+import { getStoredAuthNotice } from '../utils/authSession';
 import { Phone, CreditCard, Mail, Lock, Clock } from 'lucide-react';
 
 export function LoginScreen() {
+  const apiBase = getApiBase();
   const { login } = useAuth();
+  const { toast } = useUI();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
@@ -14,10 +19,20 @@ export function LoginScreen() {
   const [isRegister, setIsRegister] = useState(false);
   const [showPending, setShowPending] = useState(false);
   const [error, setError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    const notice = getStoredAuthNotice();
+    if (!notice) return;
+    setError(notice);
+    toast({ kind: 'warning', message: notice });
+  }, [toast]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setError('');
+    setIsSubmitting(true);
 
     const endpoint = isRegister ? '/register' : '/login';
     const body: any = { email, password };
@@ -27,8 +42,7 @@ export function LoginScreen() {
     }
 
     try {
-      const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '');
-      const res = await fetch(`${API_BASE}${endpoint}`, {
+      const res = await fetch(`${apiBase}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -56,6 +70,7 @@ export function LoginScreen() {
       }
 
       if (isRegister) {
+        toast({ kind: 'info', message: 'Cadastro recebido. Aguarde aprovação do administrador.' });
         setShowPending(true);
       } else {
         login(data.token, data.user);
@@ -64,7 +79,9 @@ export function LoginScreen() {
     } catch (err: any) {
       const msg = err?.message || 'Falha no login.';
       setError(msg);
-      alert(msg);
+      toast({ kind: 'error', message: msg });
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -81,10 +98,12 @@ export function LoginScreen() {
           </p>
           <button
             onClick={() => {
+              if (isSubmitting) return;
               setShowPending(false);
               setIsRegister(false);
             }}
             className="text-indigo-400 text-sm font-bold"
+            disabled={isSubmitting}
           >
             Voltar
           </button>
@@ -165,17 +184,22 @@ export function LoginScreen() {
             </>
           )}
 
-          <button className="w-full bg-indigo-600 hover:bg-indigo-500 text-white p-3 rounded-lg font-bold shadow-lg transition-all mt-2">
-            {isRegister ? 'SOLICITAR ACESSO' : 'ENTRAR'}
+          <button
+            disabled={isSubmitting}
+            className="w-full bg-indigo-600 hover:bg-indigo-500 text-white p-3 rounded-lg font-bold shadow-lg transition-all mt-2 disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            {isSubmitting ? (isRegister ? 'ENVIANDO...' : 'ENTRANDO...') : isRegister ? 'SOLICITAR ACESSO' : 'ENTRAR'}
           </button>
         </form>
 
         <button
           onClick={() => {
+            if (isSubmitting) return;
             setIsRegister(!isRegister);
             setError('');
           }}
           className="w-full mt-4 text-gray-500 text-xs font-bold hover:text-white uppercase"
+          disabled={isSubmitting}
         >
           {isRegister ? 'Já tenho conta' : 'Criar nova conta'}
         </button>

@@ -11,14 +11,24 @@ model User {
   id           String    @id @default(uuid())
   email        String    @unique
   passwordHash String
+  firstName    String?   @map("first_name")
+  lastName     String?   @map("last_name")
+  instagram    String?
+  avatarUrl    String?   @map("avatar_url")
   whatsapp     String?
   // Definindo o padrão como 30 dias se nada for informado
   plan         Plan      @default(PLAN_30_DAYS)
   status       Status    @default(PENDING)
   role         Role      @default(USER)
   expiresAt    DateTime?
-  googleApiKey String?
+  googleApiKey String?   @map("google_api_key")
+  togetherApiKey String? @map("together_api_key")
+  openaiApiKey String?   @map("openai_api_key")
+  openaiModel  String?   @map("openai_model")
   projects     StoryboardProject[]
+  jobs         ProcessingJob[]
+  clipAssets   VideoClipAsset[]
+  compositions VideoComposition[]
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 }
@@ -29,13 +39,122 @@ model StoryboardProject {
   user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   title     String        @default("Projeto sem título")
   status    ProjectStatus @default(DRAFT)
+  motionEffect SceneMotionEffect  @default(none) @map("motion_effect")
   inputJson Json?
   resultJson Json?
   lastError String?
+  versions  ProjectVersion[]
+  jobs      ProcessingJob[]
+  clipAssets VideoClipAsset[]
+  compositions VideoComposition[]
   createdAt DateTime      @default(now())
   updatedAt DateTime      @updatedAt
 
   @@index([userId, updatedAt])
+}
+
+model ProjectVersion {
+  id            String           @id @default(uuid())
+  projectId     String           @map("project_id")
+  project       StoryboardProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  versionNumber Int              @map("version_number")
+  snapshotJson  Json             @map("snapshot_json")
+  createdAt     DateTime         @default(now()) @map("created_at")
+  createdBy     String?          @map("created_by")
+
+  @@unique([projectId, versionNumber])
+  @@index([projectId, createdAt(sort: Desc)])
+  @@map("project_versions")
+}
+
+model ProcessingJob {
+  id          String               @id @default(uuid()) @map("job_id")
+  userId      String               @map("user_id")
+  user        User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId   String?              @map("project_id")
+  project     StoryboardProject?   @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  type        ProcessingJobType
+  status      ProcessingJobStatus  @default(QUEUED)
+  progress    Int                  @default(0)
+  message     String?
+  resultJson  Json?                @map("result")
+  error       String?
+  payloadJson Json?                @map("payload_json")
+  createdAt   DateTime             @default(now()) @map("created_at")
+  updatedAt   DateTime             @updatedAt @map("updated_at")
+  startedAt   DateTime?            @map("started_at")
+  completedAt DateTime?            @map("completed_at")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([projectId, createdAt(sort: Desc)])
+  @@map("processing_jobs")
+}
+
+model VideoClipAsset {
+  id              String               @id @default(uuid())
+  userId          String               @map("user_id")
+  user            User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId       String?              @map("project_id")
+  project         StoryboardProject?   @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  sceneNumber     Int                  @map("scene_number")
+  durationSeconds Float                @map("duration_seconds")
+  fps             Int                  @default(25)
+  resolution      String
+  motionEffect    ClipMotionEffect     @default(none) @map("motion_effect")
+  imageSourceHash String               @map("image_source_hash")
+  fingerprint     String               @unique
+  status          VideoClipAssetStatus @default(PENDING)
+  filePath        String?              @map("file_path")
+  sizeBytes       BigInt?              @map("size_bytes")
+  renderMs        Int?                 @map("render_ms")
+  error           String?
+  compositionItems VideoCompositionItem[]
+  createdAt       DateTime             @default(now()) @map("created_at")
+  updatedAt       DateTime             @updatedAt @map("updated_at")
+
+  @@index([projectId, sceneNumber])
+  @@index([status, updatedAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("video_clip_assets")
+}
+
+model VideoComposition {
+  id              String                 @id @default(uuid())
+  userId          String                 @map("user_id")
+  user            User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId       String?                @map("project_id")
+  project         StoryboardProject?     @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  fps             Int                    @default(25)
+  resolution      String
+  status          VideoCompositionStatus @default(PENDING)
+  audioHash       String?                @map("audio_hash")
+  filePath        String?                @map("file_path")
+  sizeBytes       BigInt?                @map("size_bytes")
+  durationSeconds Float?                 @map("duration_seconds")
+  renderMs        Int?                   @map("render_ms")
+  error           String?
+  items           VideoCompositionItem[]
+  createdAt       DateTime               @default(now()) @map("created_at")
+  updatedAt       DateTime               @updatedAt @map("updated_at")
+
+  @@index([status, updatedAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([projectId, createdAt(sort: Desc)])
+  @@map("video_compositions")
+}
+
+model VideoCompositionItem {
+  id            String           @id @default(uuid())
+  compositionId String           @map("composition_id")
+  composition   VideoComposition @relation(fields: [compositionId], references: [id], onDelete: Cascade)
+  orderIndex    Int              @map("order_index")
+  clipAssetId   String           @map("clip_asset_id")
+  clipAsset     VideoClipAsset   @relation(fields: [clipAssetId], references: [id], onDelete: Restrict)
+  createdAt     DateTime         @default(now()) @map("created_at")
+
+  @@unique([compositionId, orderIndex])
+  @@index([clipAssetId])
+  @@map("video_composition_items")
 }
 
 // A LISTA LIMPA E DEFINITIVA
@@ -62,5 +181,45 @@ enum ProjectStatus {
   DRAFT
   PROCESSING
   COMPLETED
+  FAILED
+}
+
+enum SceneMotionEffect {
+  none
+  zoom_in
+  ken_burns_classic
+  organic
+  organic_v2
+}
+
+enum ClipMotionEffect {
+  none
+  ken_burns_classic
+}
+
+enum ProcessingJobType {
+  STORYBOARD_GENERATION
+  VIDEO_RENDER
+  BATCH_PROCESSING
+}
+
+enum ProcessingJobStatus {
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum VideoClipAssetStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum VideoCompositionStatus {
+  PENDING
+  PROCESSING
+  READY
   FAILED
 }

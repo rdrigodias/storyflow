@@ -1,245 +1,500 @@
-
 import type { Scene } from '../types';
+import { getApiBase } from '../../utils/apiBase';
+import { handleUnauthorizedStatus } from '../../utils/authSession';
 
-const FRAME_RATE = 30;
+const API_BASE = getApiBase();
 
-// Helper to load an image
-const loadImage = (src: string): Promise<HTMLImageElement> => {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = (err) => reject(err);
-    img.src = src;
+interface RequestWithStatus<T> {
+  status: number;
+  data: T;
+  response: Response;
+}
+
+interface VideoStartResponse {
+  jobId: string;
+  status: 'running';
+  message?: string;
+}
+
+export type RenderOutputMode = 'video_only' | 'clips_only' | 'video_and_clips';
+
+interface VideoOutputDownloadRef {
+  available?: boolean;
+  downloadPath?: string;
+  downloadToken?: string;
+  downloadUrl?: string;
+  filename?: string;
+  mimeType?: string;
+  count?: number;
+  reusedClipCount?: number;
+}
+
+interface VideoResultResponse {
+  jobId?: string;
+  status: 'running' | 'completed' | 'failed';
+  message?: string;
+  error?: string;
+  outputMode?: RenderOutputMode;
+  filename?: string;
+  downloadPath?: string;
+  downloadToken?: string;
+  downloadUrl?: string;
+  progress?: number;
+  outputs?: {
+    video?: VideoOutputDownloadRef;
+    clips?: VideoOutputDownloadRef;
+  };
+}
+
+type ClipMotionEffect = 'none' | 'ken_burns_classic';
+
+const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+function getAuthHeaders(includeContentType = true) {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${localStorage.getItem('token') || ''}`,
+  };
+  if (includeContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  return headers;
+}
+
+function normalizeClipMotionEffect(value: unknown): ClipMotionEffect {
+  return value === 'ken_burns_classic' ? 'ken_burns_classic' : 'none';
+}
+
+function shouldRetryVideoStartWithFullScenes(error: unknown) {
+  const message = String((error as any)?.message || '').toLowerCase();
+  return (
+    message.includes('imageurl') &&
+    (message.includes('too_small') || message.includes('at least 1 character'))
+  );
+}
+
+async function requestWithStatus<T>(
+  path: string,
+  method: 'GET' | 'POST',
+  payload?: unknown
+): Promise<RequestWithStatus<T>> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers: getAuthHeaders(method !== 'GET'),
+    body: method === 'GET' ? undefined : JSON.stringify(payload ?? {}),
   });
-};
 
-// Ken Burns effect logic
-const getKenBurnsTransforms = (imgWidth: number, imgHeight: number, canvasWidth: number, canvasHeight: number) => {
-    const imgAspect = imgWidth / imgHeight;
-    const canvasAspect = canvasWidth / canvasHeight;
+  if (handleUnauthorizedStatus(response.status)) {
+    throw new Error('Sessão expirada. Faça login novamente.');
+  }
 
-    const initialScale = (imgAspect > canvasAspect) ? canvasHeight / imgHeight : canvasWidth / imgWidth;
-    
-    const zoomIn = Math.random() > 0.5;
-    const startScale = zoomIn ? initialScale : initialScale * 1.2;
-    const endScale = zoomIn ? initialScale * 1.2 : initialScale;
+  const data = (await response.json().catch(() => ({}))) as T;
+  return { status: response.status, data, response };
+}
 
-    const panX = Math.random() - 0.5;
-    const panY = Math.random() - 0.5;
+async function requestJson<T>(path: string, method: 'GET' | 'POST', payload?: unknown): Promise<T> {
+  const { status, data } = await requestWithStatus<T & { error?: string; message?: string }>(
+    path,
+    method,
+    payload
+  );
 
-    const getMaxOffset = (scaledSize: number, canvasSize: number) => Math.max(0, (scaledSize - canvasSize) / 2);
-    
-    const startW = imgWidth * startScale;
-    const startH = imgHeight * startScale;
-    const maxOffsetXStart = getMaxOffset(startW, canvasWidth);
-    const maxOffsetYStart = getMaxOffset(startH, canvasHeight);
-    const startX = maxOffsetXStart + panX * maxOffsetXStart;
-    const startY = maxOffsetYStart + panY * maxOffsetYStart;
+  if (status < 200 || status >= 300) {
+    throw new Error(data?.error || data?.message || 'Falha ao comunicar com o servidor.');
+  }
 
-    const endW = imgWidth * endScale;
-    const endH = imgHeight * endScale;
-    const maxOffsetXEnd = getMaxOffset(endW, canvasWidth);
-    const maxOffsetYEnd = getMaxOffset(endH, canvasHeight);
-    const endX = maxOffsetXEnd - panX * maxOffsetXEnd;
-    const endY = maxOffsetYEnd - panY * maxOffsetYEnd;
+  return data as T;
+}
 
+function parseSseEvent(block: string): { event: string; data: any } | null {
+  if (!block.trim()) return null;
+
+  let event = 'message';
+  const dataLines: string[] = [];
+  const lines = block.split('\n');
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('event:')) {
+      event = line.slice(6).trim();
+      continue;
+    }
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trim());
+    }
+  }
+
+  if (!dataLines.length) return null;
+
+  try {
     return {
-        source: { sx: 0, sy: 0, sWidth: imgWidth, sHeight: imgHeight },
-        dest: {
-            start: { dx: -startX, dy: -startY, dWidth: startW, dHeight: startH },
-            end: { dx: -endX, dy: -endY, dWidth: endW, dHeight: endH }
-        }
+      event,
+      data: JSON.parse(dataLines.join('')),
     };
-};
+  } catch {
+    return null;
+  }
+}
 
-export const generateVideoFromScenes = (
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Falha ao converter arquivo de áudio.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function objectUrlToDataUrl(audioUrl: string) {
+  const response = await fetch(audioUrl);
+  if (!response.ok) {
+    throw new Error('Falha ao ler o áudio selecionado.');
+  }
+  const blob = await response.blob();
+  return blobToDataUrl(blob);
+}
+
+async function streamVideoEvents(
+  jobId: string,
+  onProgress: (progress: number, message: string) => void
+) {
+  const response = await fetch(`${API_BASE}/video/jobs/${jobId}/events`, {
+    method: 'GET',
+    headers: getAuthHeaders(false),
+  });
+
+  if (!response.ok) {
+    if (handleUnauthorizedStatus(response.status)) {
+      throw new Error('Sessão expirada. Faça login novamente.');
+    }
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data?.error || data?.message || 'Falha ao abrir canal de progresso do vídeo.');
+  }
+
+  if (!response.body) {
+    throw new Error('Navegador não suporta stream de progresso.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    let separatorIndex = buffer.indexOf('\n\n');
+
+    while (separatorIndex >= 0) {
+      const block = buffer.slice(0, separatorIndex);
+      buffer = buffer.slice(separatorIndex + 2);
+
+      const parsed = parseSseEvent(block);
+      if (parsed) {
+        const progress =
+          typeof parsed.data?.progress === 'number'
+            ? Math.max(0, Math.min(100, parsed.data.progress))
+            : 0;
+        const message = parsed.data?.message || 'Processando vídeo...';
+        onProgress(progress, message);
+
+        if (parsed.event === 'failed') {
+          throw new Error(parsed.data?.error || parsed.data?.message || 'Falha na renderização do vídeo.');
+        }
+
+        if (parsed.event === 'completed') {
+          return;
+        }
+      }
+
+      separatorIndex = buffer.indexOf('\n\n');
+    }
+  }
+}
+
+function parseFilenameFromDisposition(contentDisposition: string | null): string | null {
+  if (!contentDisposition) return null;
+  const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1]);
+    } catch {
+      return utf8Match[1];
+    }
+  }
+  const simpleMatch = contentDisposition.match(/filename="?([^"]+)"?/i);
+  return simpleMatch?.[1] || null;
+}
+
+function buildVideoDownloadUrl(downloadPath: string, downloadToken?: string, downloadUrl?: string): string {
+  if (downloadUrl) {
+    return /^https?:\/\//i.test(downloadUrl) ? downloadUrl : `${API_BASE}${downloadUrl}`;
+  }
+
+  if (!downloadToken) {
+    return `${API_BASE}${downloadPath}`;
+  }
+
+  const separator = downloadPath.includes('?') ? '&' : '?';
+  return `${API_BASE}${downloadPath}${separator}token=${encodeURIComponent(downloadToken)}`;
+}
+
+function pickFirstNonEmptyString(...values: Array<unknown>): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function resolveOutputDownloadUrl(args: {
+  output?: VideoOutputDownloadRef;
+  fallback?: VideoOutputDownloadRef;
+  defaultFilename: string;
+}) {
+  const availableFlag = typeof args.output?.available === 'boolean' ? args.output.available : undefined;
+  const downloadPath = pickFirstNonEmptyString(args.output?.downloadPath, args.fallback?.downloadPath);
+  const downloadUrl = pickFirstNonEmptyString(args.output?.downloadUrl, args.fallback?.downloadUrl);
+  const downloadToken = pickFirstNonEmptyString(args.output?.downloadToken, args.fallback?.downloadToken);
+  const filename =
+    pickFirstNonEmptyString(args.output?.filename, args.fallback?.filename) || args.defaultFilename;
+  const isAvailable = availableFlag ?? Boolean(downloadPath || downloadUrl);
+
+  if (!isAvailable) return null;
+  if (!downloadPath && !downloadUrl) return null;
+
+  return {
+    url: buildVideoDownloadUrl(downloadPath || '', downloadToken, downloadUrl),
+    filename,
+  };
+}
+
+async function downloadRenderedVideo(downloadPath: string, fallbackFilename?: string) {
+  let lastNetworkError: Error | null = null;
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const response = await fetch(`${API_BASE}${downloadPath}`, {
+        method: 'GET',
+        headers: getAuthHeaders(false),
+      });
+
+      if (!response.ok) {
+        if (handleUnauthorizedStatus(response.status)) {
+          throw new Error('Sessão expirada. Faça login novamente.');
+        }
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data?.error || data?.message || 'Falha ao baixar vídeo renderizado.');
+      }
+
+      const blob = await response.blob();
+      const contentDisposition = response.headers.get('content-disposition');
+      const filename =
+        parseFilenameFromDisposition(contentDisposition) ||
+        fallbackFilename ||
+        'storyboard.mp4';
+
+      return {
+        url: URL.createObjectURL(blob),
+        filename,
+      };
+    } catch (error: any) {
+      const isNetworkError = error instanceof TypeError;
+      if (!isNetworkError || attempt === 3) {
+        throw error;
+      }
+
+      lastNetworkError = error;
+      await sleep(attempt * 750);
+    }
+  }
+
+  throw lastNetworkError || new Error('Falha ao baixar vídeo renderizado.');
+}
+
+async function waitForVideoResult(
+  jobId: string,
+  onProgress: (progress: number, message: string) => void
+): Promise<{
+  outputMode: RenderOutputMode;
+  video?: { url: string; filename: string };
+  clips?: { url: string; filename: string };
+}> {
+  const timeoutAt = Date.now() + 60 * 60 * 1000;
+
+  while (Date.now() < timeoutAt) {
+    const { status, data } = await requestWithStatus<VideoResultResponse & { error?: string; message?: string }>(
+      `/video/jobs/${jobId}/result`,
+      'GET'
+    );
+
+    if (status === 202 || data.status === 'running') {
+      onProgress(
+        typeof data.progress === 'number' ? data.progress : 90,
+        data.message || 'Renderizando vídeo...'
+      );
+      await sleep(2000);
+      continue;
+    }
+
+    if (status >= 400 || data.status === 'failed') {
+      throw new Error(data.error || data.message || 'Falha no processamento do vídeo.');
+    }
+
+    if (data.status === 'completed') {
+      const outputMode: RenderOutputMode =
+        data.outputMode === 'clips_only' || data.outputMode === 'video_and_clips'
+          ? data.outputMode
+          : 'video_only';
+
+      const videoOutput = resolveOutputDownloadUrl({
+        output: data.outputs?.video,
+        fallback: {
+          downloadPath: data.downloadPath,
+          downloadToken: data.downloadToken,
+          downloadUrl: data.downloadUrl,
+          filename: data.filename,
+        },
+        defaultFilename: 'storyboard.mp4',
+      });
+      const clipsOutput = resolveOutputDownloadUrl({
+        output: data.outputs?.clips,
+        fallback: {
+          downloadToken: data.downloadToken,
+        },
+        defaultFilename: 'storyboard_clips.zip',
+      });
+
+      if (videoOutput || clipsOutput) {
+        if (videoOutput && clipsOutput) {
+          onProgress(98, 'Vídeo e clipes prontos para download.');
+        } else if (clipsOutput) {
+          onProgress(98, 'Clipes prontos para download.');
+        } else {
+          onProgress(98, 'Vídeo pronto para download.');
+        }
+        return {
+          outputMode,
+          video: videoOutput || undefined,
+          clips: clipsOutput || undefined,
+        };
+      }
+
+      if (data.downloadPath) {
+        if (data.downloadToken || data.downloadUrl) {
+          onProgress(98, 'Vídeo pronto para download.');
+          return {
+            outputMode,
+            video: {
+              url: buildVideoDownloadUrl(data.downloadPath, data.downloadToken, data.downloadUrl),
+              filename: data.filename || 'storyboard.mp4',
+            },
+          };
+        }
+
+        onProgress(96, 'Preparando arquivo para download...');
+        const downloadedVideo = await downloadRenderedVideo(data.downloadPath, data.filename);
+        return {
+          outputMode,
+          video: downloadedVideo,
+        };
+      }
+    }
+
+    throw new Error('Resposta inválida do servidor ao obter resultado do vídeo.');
+  }
+
+  throw new Error('Tempo limite excedido ao aguardar renderização do vídeo.');
+}
+
+export async function generateVideoFromScenes(
   scenes: Scene[],
   audioUrl: string | null,
   resolution: '720p' | '1080p',
-  onProgress: (progress: number, message: string) => void
-): Promise<{ url: string; filename: string }> => {
-    return new Promise(async (resolve, reject) => {
-        const width = resolution === '1080p' ? 1920 : 1280;
-        const height = resolution === '1080p' ? 1080 : 720;
+  onProgress: (progress: number, message: string) => void,
+  projectId?: string,
+  outputMode: RenderOutputMode = 'video_only'
+): Promise<{
+  outputMode: RenderOutputMode;
+  video?: { url: string; filename: string };
+  clips?: { url: string; filename: string };
+}> {
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    throw new Error('Não há cenas para renderizar.');
+  }
 
-        onProgress(0, 'Iniciando a renderização do vídeo...');
+  const resolvedProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+  const useCompactScenePayload = resolvedProjectId.length > 0;
 
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d', { alpha: false }); // Performance optimization
-        if (!ctx) {
-            return reject(new Error('Não foi possível obter o contexto 2D do canvas.'));
-        }
-        
-        const PREFERRED_MIME_TYPE = 'video/mp4; codecs="avc1.42E01E"';
-        const FALLBACK_MIME_TYPE = 'video/webm; codecs=vp9';
-        const selectedMimeType = MediaRecorder.isTypeSupported(PREFERRED_MIME_TYPE)
-          ? PREFERRED_MIME_TYPE
-          : FALLBACK_MIME_TYPE;
-        const extension = selectedMimeType.startsWith('video/mp4') ? 'mp4' : 'webm';
+  onProgress(0, 'Preparando renderização...');
 
-        const canvasStream = canvas.captureStream(FRAME_RATE);
-        
-        let finalStream: MediaStream;
-        let totalDuration = scenes.reduce((sum, s) => sum + s.durationSeconds, 0);
-        let scaledScenes = [...scenes];
-        let audioSourceNode: AudioBufferSourceNode | null = null;
-        let audioContext: AudioContext | null = null;
-        let renderInterval: number | null = null;
+  let audioDataUrl: string | undefined;
+  if (audioUrl) {
+    onProgress(2, 'Processando áudio...');
+    audioDataUrl = await objectUrlToDataUrl(audioUrl);
+  }
 
-        if (audioUrl) {
-            try {
-                onProgress(5, 'Processando e sincronizando áudio...');
-                audioContext = new AudioContext();
-                const response = await fetch(audioUrl);
-                const arrayBuffer = await response.arrayBuffer();
-                const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+  const normalizedScenes = scenes.map((scene) => ({
+    sceneNumber: scene.sceneNumber,
+    durationSeconds: scene.durationSeconds,
+    imageUrl: useCompactScenePayload ? '' : scene.imageUrl,
+    motionEffect: normalizeClipMotionEffect(scene.motionEffect),
+  }));
+  const defaultMotionEffect = normalizedScenes[0]?.motionEffect || 'none';
+  const baseStartPayload = {
+    projectId: resolvedProjectId || undefined,
+    pipeline: 'clips' as const,
+    outputMode,
+    fps: 25 as const,
+    resolution,
+    motionEffect: defaultMotionEffect,
+    audioDataUrl: audioDataUrl || undefined,
+  };
 
-                totalDuration = audioBuffer.duration;
-                
-                const totalSrtDuration = scenes.reduce((sum, s) => sum + s.durationSeconds, 0);
-                if (totalSrtDuration > 0.1) {
-                    const scaleFactor = totalDuration / totalSrtDuration;
-                    scaledScenes = scenes.map(scene => ({
-                        ...scene,
-                        durationSeconds: scene.durationSeconds * scaleFactor
-                    }));
-
-                    const sumOfScaledDurations = scaledScenes.reduce((sum, s) => sum + s.durationSeconds, 0);
-                    const diff = totalDuration - sumOfScaledDurations;
-                    if (scaledScenes.length > 0 && Math.abs(diff) > 0.001) {
-                        scaledScenes[scaledScenes.length - 1].durationSeconds += diff;
-                    }
-                }
-                
-                const destination = audioContext.createMediaStreamDestination();
-                audioSourceNode = audioContext.createBufferSource();
-                audioSourceNode.buffer = audioBuffer;
-                audioSourceNode.connect(destination);
-
-                finalStream = new MediaStream([...canvasStream.getTracks(), ...destination.stream.getTracks()]);
-            } catch(e) {
-                console.error("Erro ao processar o áudio:", e);
-                audioContext?.close().catch(console.error);
-                return reject(new Error("Falha ao processar o arquivo de áudio. Verifique se o arquivo não está corrompido."));
-            }
-        } else {
-            finalStream = canvasStream;
-        }
-
-        if (totalDuration <= 0) {
-            return reject(new Error("A duração do vídeo é zero. Não é possível gerar um clipe."));
-        }
-
-        const recorder = new MediaRecorder(finalStream, { mimeType: selectedMimeType, videoBitsPerSecond: resolution === '1080p' ? 8000000 : 5000000 });
-        const videoChunks: Blob[] = [];
-
-        const cleanup = () => {
-            if (renderInterval) clearInterval(renderInterval);
-            renderInterval = null;
-            audioSourceNode?.stop();
-            audioSourceNode?.disconnect();
-            audioContext?.close().catch(console.error);
-        };
-        
-        recorder.ondataavailable = (event) => {
-            if (event.data.size > 0) {
-                videoChunks.push(event.data);
-            }
-        };
-
-        recorder.onstop = () => {
-            cleanup();
-            if (videoChunks.length === 0) {
-                return reject(new Error('A gravação do vídeo falhou, nenhum dado foi capturado. Verifique a duração do seu roteiro/áudio.'));
-            }
-            const videoBlob = new Blob(videoChunks, { type: selectedMimeType });
-            const finalVideoUrl = URL.createObjectURL(videoBlob);
-            const filename = `storyboard_${resolution}.${extension}`;
-            onProgress(100, 'Vídeo renderizado com sucesso!');
-            resolve({ url: finalVideoUrl, filename });
-        };
-
-        recorder.onerror = (event) => {
-            cleanup();
-            console.error("MediaRecorder error:", event);
-            reject(new Error('Ocorreu um erro durante a gravação do vídeo.'));
-        };
-        
-        try {
-            onProgress(10, 'Carregando imagens em alta resolução...');
-            const images = await Promise.all(scaledScenes.map(scene => loadImage(scene.imageUrl)));
-            const transforms = images.map(img => getKenBurnsTransforms(img.width, img.height, width, height));
-
-            const sceneStartTimes: number[] = [0];
-            for (let i = 0; i < scaledScenes.length - 1; i++) {
-                sceneStartTimes.push(sceneStartTimes[i] + scaledScenes[i].durationSeconds);
-            }
-            
-            recorder.start();
-            audioSourceNode?.start(0);
-
-            const startTime = performance.now();
-            let currentSceneIndex = 0;
-            let lastReportedProgress = -1;
-            
-            renderInterval = window.setInterval(() => {
-                const currentTime = (performance.now() - startTime) / 1000;
-                
-                if (currentTime >= totalDuration) {
-                    if (recorder.state === 'recording') {
-                        recorder.stop();
-                    }
-                    return;
-                }
-
-                while (currentSceneIndex < scaledScenes.length - 1 && currentTime >= sceneStartTimes[currentSceneIndex + 1]) {
-                    currentSceneIndex++;
-                }
-
-                const scene = scaledScenes[currentSceneIndex];
-                const img = images[currentSceneIndex];
-                const transform = transforms[currentSceneIndex];
-                const sceneStartTime = sceneStartTimes[currentSceneIndex];
-                
-                const timeInScene = currentTime - sceneStartTime;
-                const progress = scene.durationSeconds > 0.001 ? Math.min(1, timeInScene / scene.durationSeconds) : 1;
-
-                const dx = transform.dest.start.dx + (transform.dest.end.dx - transform.dest.start.dx) * progress;
-                const dy = transform.dest.start.dy + (transform.dest.end.dy - transform.dest.start.dy) * progress;
-                const dWidth = transform.dest.start.dWidth + (transform.dest.end.dWidth - transform.dest.start.dWidth) * progress;
-                const dHeight = transform.dest.start.dHeight + (transform.dest.end.dHeight - transform.dest.start.dHeight) * progress;
-
-                ctx.fillStyle = 'black';
-                ctx.fillRect(0, 0, width, height);
-                ctx.drawImage(
-                    img, 
-                    transform.source.sx, transform.source.sy, 
-                    transform.source.sWidth, transform.source.sHeight,
-                    dx, dy, dWidth, dHeight
-                );
-                
-                // Calculate progress from 10% to 95% (leaving room for start and end)
-                const renderPercent = (currentTime / totalDuration);
-                const visualProgress = 10 + Math.floor(renderPercent * 85);
-
-                if (visualProgress > lastReportedProgress) {
-                    onProgress(visualProgress, `Renderizando cena ${currentSceneIndex + 1}/${scaledScenes.length}...`);
-                    lastReportedProgress = visualProgress;
-                }
-
-            }, 1000 / FRAME_RATE);
-
-        } catch (error) {
-            if (recorder.state === 'recording') {
-                recorder.stop();
-            } else {
-                cleanup();
-            }
-            console.error("Erro durante a geração do vídeo:", error);
-            reject(error);
-        }
+  let started: VideoStartResponse;
+  try {
+    started = await requestJson<VideoStartResponse>('/video/render/start', 'POST', {
+      ...baseStartPayload,
+      scenes: normalizedScenes,
     });
-};
+  } catch (error: any) {
+    if (useCompactScenePayload && shouldRetryVideoStartWithFullScenes(error)) {
+      onProgress(4, 'Compatibilidade detectada: reenviando payload completo de cenas...');
+      started = await requestJson<VideoStartResponse>('/video/render/start', 'POST', {
+        ...baseStartPayload,
+        scenes: scenes.map((scene) => ({
+          sceneNumber: scene.sceneNumber,
+          durationSeconds: scene.durationSeconds,
+          imageUrl: scene.imageUrl,
+          motionEffect: normalizeClipMotionEffect(scene.motionEffect),
+        })),
+      });
+    } else {
+      throw error;
+    }
+  }
+
+  onProgress(5, started.message || 'Renderização enfileirada.');
+
+  try {
+    await streamVideoEvents(started.jobId, onProgress);
+  } catch (error: any) {
+    onProgress(
+      80,
+      error?.message || 'Canal de progresso indisponível. Continuando monitoramento...'
+    );
+  }
+
+  const result = await waitForVideoResult(started.jobId, onProgress);
+  if (result.video && result.clips) {
+    onProgress(100, 'Vídeo e clipes renderizados com sucesso.');
+  } else if (result.clips) {
+    onProgress(100, 'Clipes renderizados com sucesso.');
+  } else {
+    onProgress(100, 'Vídeo renderizado com sucesso.');
+  }
+  return result;
+}

@@ -4,38 +4,71 @@ interface ApiKeyModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (apiKey: string) => Promise<void>; // o salvamento/validação acontece fora (backend)
+  onLoadCurrentKey?: () => Promise<string | null>;
+  onDelete?: () => Promise<boolean>;
   canClose: boolean;
 }
 
-export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalProps) {
+export function ApiKeyModal({
+  isOpen,
+  onClose,
+  onSave,
+  onLoadCurrentKey,
+  onDelete,
+  canClose,
+}: ApiKeyModalProps) {
   const [keyInput, setKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadingSavedKey, setLoadingSavedKey] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [status, setStatus] = useState<"idle" | "success" | "error">("idle");
   const [message, setMessage] = useState("");
 
-  // Ao abrir: carrega do localStorage para exibir como ******** (password) e permitir copiar/editar.
-  useEffect(() => {
-    if (isOpen) {
-      const stored =
-        localStorage.getItem("googleApiKey") ||
-        localStorage.getItem("apiKey") ||
-        "";
-      setKeyInput(stored);
-      setShowKey(false);
-      setLoading(false);
-      setStatus("idle");
-      setMessage("");
-      return;
-    }
-
-    // Ao fechar: mantém o comportamento atual de limpar estado (não altera backend)
+  const resetModalState = () => {
     setKeyInput("");
     setShowKey(false);
     setLoading(false);
+    setLoadingSavedKey(false);
+    setDeleting(false);
     setStatus("idle");
     setMessage("");
-  }, [isOpen]);
+  };
+
+  // Ao abrir: recarrega a chave salva no servidor (quando disponível).
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!isOpen) {
+      resetModalState();
+      return;
+    }
+
+    resetModalState();
+    if (!onLoadCurrentKey) return;
+
+    const loadSavedKey = async () => {
+      setLoadingSavedKey(true);
+      try {
+        const existingKey = await onLoadCurrentKey();
+        if (cancelled) return;
+        setKeyInput(existingKey || "");
+      } catch (e: any) {
+        if (cancelled) return;
+        setStatus("error");
+        setMessage(e?.message || "Falha ao carregar API Key salva.");
+      } finally {
+        if (!cancelled) {
+          setLoadingSavedKey(false);
+        }
+      }
+    };
+
+    void loadSavedKey();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, onLoadCurrentKey]);
 
   if (!isOpen) return null;
 
@@ -52,9 +85,6 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
       // delega para quem chamou salvar/validar no backend
       await onSave(keyInput.trim());
 
-      // garante persistência local (UX)
-      localStorage.setItem("googleApiKey", keyInput.trim());
-
       setStatus("success");
       setMessage("API Key salva com sucesso.");
     } catch (e: any) {
@@ -62,6 +92,29 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
       setMessage(e?.message || "Falha ao salvar API Key.");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!onDelete) return;
+
+    setDeleting(true);
+    setStatus("idle");
+    setMessage("");
+
+    try {
+      const deleted = await onDelete();
+      if (!deleted) return;
+
+      setKeyInput("");
+      setShowKey(false);
+      setStatus("success");
+      setMessage("API Key excluída com sucesso.");
+    } catch (e: any) {
+      setStatus("error");
+      setMessage(e?.message || "Falha ao excluir API Key.");
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -76,13 +129,11 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
     }
   };
 
-  const handleRemoveLocal = () => {
-    localStorage.removeItem("googleApiKey");
-    localStorage.removeItem("apiKey");
+  const handleClearInput = () => {
     setKeyInput("");
     setShowKey(false);
     setStatus("success");
-    setMessage("API Key removida deste navegador.");
+    setMessage("Campo limpo.");
   };
 
   return (
@@ -92,7 +143,7 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
           <div>
             <h2 className="text-lg font-black text-white">Configurar API Key</h2>
             <p className="text-sm text-gray-400 mt-1">
-              Cole sua API Key. O sistema irá validar/salvar no servidor.
+              Cole sua API Key do Google AI Studio. A chave é validada e salva de forma segura no servidor.
             </p>
           </div>
 
@@ -123,6 +174,7 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
                 type="button"
                 className="text-gray-400 hover:text-white"
                 onClick={() => setShowKey((v) => !v)}
+                disabled={loadingSavedKey}
                 title={showKey ? "Ocultar" : "Mostrar"}
               >
                 {showKey ? "🙈" : "👁️"}
@@ -132,7 +184,7 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
                 type="button"
                 className="text-gray-400 hover:text-white"
                 onClick={handleCopy}
-                disabled={!keyInput}
+                disabled={!keyInput || loadingSavedKey}
                 title="Copiar"
               >
                 📋
@@ -141,14 +193,18 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
               <button
                 type="button"
                 className="text-red-400 hover:text-red-300"
-                onClick={handleRemoveLocal}
-                disabled={!keyInput}
-                title="Remover deste navegador"
+                onClick={handleClearInput}
+                disabled={!keyInput || loadingSavedKey}
+                title="Limpar campo"
               >
-                🗑
+                🧹
               </button>
             </div>
           </div>
+
+          {loadingSavedKey && (
+            <p className="mt-2 text-xs text-gray-400">Carregando chave salva...</p>
+          )}
         </div>
 
         {status !== "idle" && (
@@ -162,10 +218,20 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
         )}
 
         <div className="mt-5 flex gap-3 justify-end">
+          {onDelete && (
+            <button
+              className="px-4 py-2 rounded-lg bg-red-700/80 hover:bg-red-600 font-bold text-sm disabled:opacity-50"
+              onClick={handleDelete}
+              disabled={deleting || loading || loadingSavedKey || !keyInput}
+            >
+              {deleting ? "Excluindo..." : "Excluir"}
+            </button>
+          )}
+
           <button
             className="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 font-bold text-sm"
             onClick={() => canClose && onClose()}
-            disabled={!canClose || loading}
+            disabled={!canClose || loading || deleting || loadingSavedKey}
           >
             Cancelar
           </button>
@@ -173,7 +239,7 @@ export function ApiKeyModal({ isOpen, onClose, onSave, canClose }: ApiKeyModalPr
           <button
             className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 font-bold text-sm disabled:opacity-50"
             onClick={handleSave}
-            disabled={loading}
+            disabled={loading || deleting || loadingSavedKey}
           >
             {loading ? "Salvando..." : "Salvar"}
           </button>

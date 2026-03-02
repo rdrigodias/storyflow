@@ -1,5 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHmac, randomUUID } from 'node:crypto';
@@ -8,8 +9,20 @@ import { PrismaClient } from '@prisma/client';
 const port = 3200 + Math.floor(Math.random() * 500);
 const baseUrl = `http://127.0.0.1:${port}`;
 const jwtSecret = process.env.JWT_SECRET || 'test-jwt-secret';
-const databaseUrl =
-  process.env.DATABASE_URL || 'postgresql://user:password@127.0.0.1:5432/storyflow?schema=public';
+
+function withIntegrationTestSchema(rawDatabaseUrl) {
+  const fallback = 'postgresql://user:password@127.0.0.1:5432/storyflow?schema=integration_tests';
+
+  try {
+    const parsed = new URL(rawDatabaseUrl || fallback);
+    parsed.searchParams.set('schema', process.env.INTEGRATION_TEST_SCHEMA || 'integration_tests');
+    return parsed.toString();
+  } catch {
+    return fallback;
+  }
+}
+
+const databaseUrl = withIntegrationTestSchema(process.env.DATABASE_URL);
 const prisma = new PrismaClient({
   datasources: {
     db: {
@@ -18,6 +31,8 @@ const prisma = new PrismaClient({
   },
 });
 const geminiPermissionDeniedMessage = 'Conta sem permissão para gerar conteúdo.';
+const testImageDataUrl =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/5qkAAAAASUVORK5CYII=';
 let serverProcess;
 let serverLogs = '';
 let databaseReady = false;
@@ -41,6 +56,20 @@ async function waitForServerReady() {
   throw new Error(`Server did not start in time.\nLogs:\n${serverLogs}`);
 }
 
+async function waitForServerLogPattern(pattern, fromIndex = 0, timeoutMs = 10000) {
+  const timeoutAt = Date.now() + timeoutMs;
+
+  while (Date.now() < timeoutAt) {
+    const slice = serverLogs.slice(fromIndex);
+    if (slice.includes(pattern)) {
+      return slice;
+    }
+    await sleep(100);
+  }
+
+  throw new Error(`Timeout aguardando padrão de log: ${pattern}`);
+}
+
 function signJwt(payload) {
   const header = { alg: 'HS256', typ: 'JWT' };
   const encodedHeader = Buffer.from(JSON.stringify(header)).toString('base64url');
@@ -50,8 +79,9 @@ function signJwt(payload) {
   return `${content}.${signature}`;
 }
 
-async function createAuthUser(label = 'integration') {
-  const uniqueId = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+async function createAuthUser(label = 'integration', options = {}) {
+  const { withApiKey = true } = options;
+  const uniqueId = randomUUID();
   const email = `${label}-${uniqueId}@example.com`;
   const password = '123456';
 
@@ -62,7 +92,7 @@ async function createAuthUser(label = 'integration') {
   });
   const registerBody = await registerResponse.json();
 
-  assert.equal(registerResponse.status, 200);
+  assert.equal(registerResponse.status, 200, JSON.stringify(registerBody));
   assert.equal(registerBody.success, true);
   assert.ok(registerBody.user?.id);
   assert.ok(registerBody.user?.role);
@@ -72,6 +102,20 @@ async function createAuthUser(label = 'integration') {
     role: registerBody.user.role,
     iat: Math.floor(Date.now() / 1000),
   });
+
+  if (withApiKey) {
+    const validApiKey = `AIza${'A'.repeat(30)}`;
+    const saveKeyResponse = await fetch(`${baseUrl}/user/apikey`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ apiKey: validApiKey }),
+    });
+
+    assert.equal(saveKeyResponse.status, 200);
+  }
 
   return {
     user: registerBody.user,
@@ -147,6 +191,97 @@ async function waitForJobResult(token, jobId, timeoutMs = 15000) {
   }
 
   throw new Error(`Timeout aguardando resultado do job ${jobId}`);
+}
+
+function buildSilentWavDataUrl(durationSeconds = 1, sampleRate = 8000) {
+  const channels = 1;
+  const bitsPerSample = 16;
+  const bytesPerSample = bitsPerSample / 8;
+  const sampleCount = Math.max(1, Math.floor(durationSeconds * sampleRate));
+  const dataSize = sampleCount * channels * bytesPerSample;
+  const buffer = Buffer.alloc(44 + dataSize);
+
+  buffer.write('RIFF', 0);
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write('WAVE', 8);
+  buffer.write('fmt ', 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(channels, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * channels * bytesPerSample, 28);
+  buffer.writeUInt16LE(channels * bytesPerSample, 32);
+  buffer.writeUInt16LE(bitsPerSample, 34);
+  buffer.write('data', 36);
+  buffer.writeUInt32LE(dataSize, 40);
+
+  return `data:audio/wav;base64,${buffer.toString('base64')}`;
+}
+
+async function waitForVideoJobResult(token, jobId, timeoutMs = 120000) {
+  const timeoutAt = Date.now() + timeoutMs;
+
+  while (Date.now() < timeoutAt) {
+    const response = await fetch(`${baseUrl}/video/jobs/${jobId}/result`, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+    const body = await response.json().catch(() => ({}));
+
+    if (response.status === 202 || body?.status === 'running') {
+      await sleep(150);
+      continue;
+    }
+
+    return { status: response.status, body };
+  }
+
+  throw new Error(`Timeout aguardando resultado do vídeo ${jobId}`);
+}
+
+function resolveVideoDownloadUrl(result) {
+  if (typeof result?.downloadUrl === 'string' && result.downloadUrl.length > 0) {
+    if (/^https?:\/\//i.test(result.downloadUrl)) {
+      return result.downloadUrl;
+    }
+    return `${baseUrl}${result.downloadUrl}`;
+  }
+
+  assert.ok(typeof result?.downloadPath === 'string' && result.downloadPath.length > 0);
+  const separator = result.downloadPath.includes('?') ? '&' : '?';
+  const tokenSuffix =
+    typeof result?.downloadToken === 'string' && result.downloadToken.length > 0
+      ? `${separator}token=${encodeURIComponent(result.downloadToken)}`
+      : '';
+
+  return `${baseUrl}${result.downloadPath}${tokenSuffix}`;
+}
+
+function resolveOutputDownloadUrl(output, fallbackToken) {
+  if (!output || typeof output !== 'object') {
+    throw new Error('Output de download inválido.');
+  }
+
+  if (typeof output.downloadUrl === 'string' && output.downloadUrl.length > 0) {
+    if (/^https?:\/\//i.test(output.downloadUrl)) {
+      return output.downloadUrl;
+    }
+    return `${baseUrl}${output.downloadUrl}`;
+  }
+
+  assert.ok(typeof output.downloadPath === 'string' && output.downloadPath.length > 0);
+  const separator = output.downloadPath.includes('?') ? '&' : '?';
+  const token =
+    (typeof output.downloadToken === 'string' && output.downloadToken.length > 0
+      ? output.downloadToken
+      : typeof fallbackToken === 'string' && fallbackToken.length > 0
+        ? fallbackToken
+        : '') || '';
+  const tokenSuffix = token ? `${separator}token=${encodeURIComponent(token)}` : '';
+
+  return `${baseUrl}${output.downloadPath}${tokenSuffix}`;
 }
 
 function parseSseBlock(block) {
@@ -632,6 +767,104 @@ test('GET /me with expired token should be unauthorized', async () => {
   assert.ok(body.error || body.message);
 });
 
+test('PUT /user/profile should persist first name, last name, instagram and avatar', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { token } = await createAuthUser('integration-user-profile', { withApiKey: false });
+  const avatarDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA';
+
+  const response = await fetch(`${baseUrl}/user/profile`, {
+    method: 'PUT',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      firstName: 'Joao',
+      lastName: 'Silva',
+      instagram: '@joao.silva',
+      avatarUrl: avatarDataUrl,
+    }),
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(body.user.firstName, 'Joao');
+  assert.equal(body.user.lastName, 'Silva');
+  assert.equal(body.user.instagram, 'joao.silva');
+  assert.equal(body.user.avatarUrl, avatarDataUrl);
+  assert.equal(body.user.email.includes('@example.com'), true);
+});
+
+test('POST /user/change-password should update credentials', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { user, token } = await createAuthUser('integration-user-change-password', {
+    withApiKey: false,
+  });
+  await updateUserStatus(user.id, 'ACTIVE');
+
+  const wrongCurrentResponse = await fetch(`${baseUrl}/user/change-password`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      currentPassword: 'senha_errada',
+      newPassword: '654321',
+    }),
+  });
+  const wrongCurrentBody = await wrongCurrentResponse.json();
+
+  assert.equal(wrongCurrentResponse.status, 400);
+  assert.equal(wrongCurrentBody.message, 'Senha atual inválida.');
+
+  const updateResponse = await fetch(`${baseUrl}/user/change-password`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      currentPassword: '123456',
+      newPassword: '654321',
+    }),
+  });
+  const updateBody = await updateResponse.json();
+
+  assert.equal(updateResponse.status, 200);
+  assert.equal(updateBody.message, 'Senha alterada com sucesso.');
+
+  const oldLoginResponse = await fetch(`${baseUrl}/login`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      email: user.email,
+      password: '123456',
+    }),
+  });
+  assert.equal(oldLoginResponse.status, 400);
+
+  const newLoginResponse = await fetch(`${baseUrl}/login`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      email: user.email,
+      password: '654321',
+    }),
+  });
+  const newLoginBody = await newLoginResponse.json();
+
+  assert.equal(newLoginResponse.status, 200);
+  assert.ok(newLoginBody.token);
+});
+
 test('PUT /user/apikey without token should be unauthorized', async () => {
   const response = await fetch(`${baseUrl}/user/apikey`, {
     method: 'PUT',
@@ -757,10 +990,10 @@ test('PUT /user/apikey should return 400 for invalid key format', async (t) => {
   assert.ok(body.error || body.message);
 });
 
-test('PUT /user/apikey should persist valid key and expose it in GET /me', async (t) => {
+test('PUT /user/apikey should persist valid key and expose status in GET /me', async (t) => {
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
-  const { token } = await createAuthUser('integration-apikey-valid');
+  const { token } = await createAuthUser('integration-apikey-valid', { withApiKey: false });
   const validApiKey = `AIza${'A'.repeat(30)}`;
 
   const saveResponse = await fetch(`${baseUrl}/user/apikey`, {
@@ -789,7 +1022,68 @@ test('PUT /user/apikey should persist valid key and expose it in GET /me', async
   const meBody = await meResponse.json();
 
   assert.equal(meResponse.status, 200);
-  assert.equal(meBody.googleApiKey, validApiKey);
+  assert.equal(meBody.hasGoogleApiKey, true);
+  assert.equal(meBody.googleApiKey, undefined);
+});
+
+test('GET /user/apikey should return saved key for authenticated user', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { token } = await createAuthUser('integration-apikey-read', { withApiKey: false });
+  const validApiKey = `AIza${'B'.repeat(30)}`;
+
+  const saveResponse = await fetch(`${baseUrl}/user/apikey`, {
+    method: 'PUT',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ apiKey: validApiKey }),
+  });
+  assert.equal(saveResponse.status, 200);
+
+  const getResponse = await fetch(`${baseUrl}/user/apikey`, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${token}`,
+    },
+  });
+  const getBody = await getResponse.json();
+
+  assert.equal(getResponse.status, 200);
+  assert.equal(getBody.hasGoogleApiKey, true);
+  // Segurança: a API não devolve a chave completa em claro.
+  assert.equal(getBody.apiKey, null);
+  assert.equal(typeof getBody.maskedApiKey, 'string');
+});
+
+test('DELETE /user/apikey should remove saved key', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { token } = await createAuthUser('integration-apikey-delete');
+
+  const deleteResponse = await fetch(`${baseUrl}/user/apikey`, {
+    method: 'DELETE',
+    headers: {
+      authorization: `Bearer ${token}`,
+    },
+  });
+  const deleteBody = await deleteResponse.json();
+
+  assert.equal(deleteResponse.status, 200);
+  assert.equal(deleteBody.success, true);
+
+  const getResponse = await fetch(`${baseUrl}/user/apikey`, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${token}`,
+    },
+  });
+  const getBody = await getResponse.json();
+
+  assert.equal(getResponse.status, 200);
+  assert.equal(getBody.hasGoogleApiKey, false);
+  assert.equal(getBody.apiKey, null);
 });
 
 test('GET /projects without token should be unauthorized', async () => {
@@ -1186,6 +1480,149 @@ test('GET /admin/users with non-admin role should be forbidden', async () => {
   assert.equal(body.message, 'Acesso Negado');
 });
 
+test('POST /admin/users/:userId/password with non-admin role should be forbidden', async () => {
+  const token = signJwt({
+    id: 'synthetic-user-id',
+    role: 'USER',
+    iat: Math.floor(Date.now() / 1000),
+  });
+
+  const response = await fetch(`${baseUrl}/admin/users/${randomUUID()}/password`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      newPassword: '123456',
+    }),
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 403);
+  assert.equal(body.message, 'Acesso Negado');
+});
+
+test('DELETE /admin/users/:userId with non-admin role should be forbidden', async () => {
+  const token = signJwt({
+    id: 'synthetic-user-id',
+    role: 'USER',
+    iat: Math.floor(Date.now() / 1000),
+  });
+
+  const response = await fetch(`${baseUrl}/admin/users/${randomUUID()}`, {
+    method: 'DELETE',
+    headers: {
+      authorization: `Bearer ${token}`,
+    },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 403);
+  assert.equal(body.message, 'Acesso Negado');
+});
+
+test('POST /admin/users/:userId/password should update password when admin role and DB is ready', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { user } = await createAuthUser('integration-admin-update-password', { withApiKey: false });
+  await updateUserStatus(user.id, 'ACTIVE');
+
+  const adminToken = signJwt({
+    id: 'synthetic-admin-id',
+    role: 'ADMIN',
+    iat: Math.floor(Date.now() / 1000),
+  });
+
+  const updateResponse = await fetch(`${baseUrl}/admin/users/${user.id}/password`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${adminToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      newPassword: '654321',
+    }),
+  });
+  const updateBody = await updateResponse.json();
+
+  assert.equal(updateResponse.status, 200);
+  assert.equal(updateBody.message, 'Senha atualizada com sucesso.');
+
+  const oldLoginResponse = await fetch(`${baseUrl}/login`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      email: user.email,
+      password: '123456',
+    }),
+  });
+  assert.equal(oldLoginResponse.status, 400);
+
+  const newLoginResponse = await fetch(`${baseUrl}/login`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      email: user.email,
+      password: '654321',
+    }),
+  });
+  const newLoginBody = await newLoginResponse.json();
+
+  assert.equal(newLoginResponse.status, 200);
+  assert.ok(newLoginBody.token);
+});
+
+test('DELETE /admin/users/:userId should delete user when admin role and DB is ready', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { user } = await createAuthUser('integration-admin-delete-user', { withApiKey: false });
+
+  const adminToken = signJwt({
+    id: 'synthetic-admin-id',
+    role: 'ADMIN',
+    iat: Math.floor(Date.now() / 1000),
+  });
+
+  const deleteResponse = await fetch(`${baseUrl}/admin/users/${user.id}`, {
+    method: 'DELETE',
+    headers: {
+      authorization: `Bearer ${adminToken}`,
+    },
+  });
+  const deleteBody = await deleteResponse.json();
+
+  assert.equal(deleteResponse.status, 200);
+  assert.equal(deleteBody.message, 'Usuário excluído com sucesso.');
+
+  const deletedUser = await prisma.user.findUnique({ where: { id: user.id } });
+  assert.equal(deletedUser, null);
+});
+
+test('DELETE /admin/users/:userId should block self-delete', async () => {
+  const selfId = randomUUID();
+  const adminToken = signJwt({
+    id: selfId,
+    role: 'ADMIN',
+    iat: Math.floor(Date.now() / 1000),
+  });
+
+  const response = await fetch(`${baseUrl}/admin/users/${selfId}`, {
+    method: 'DELETE',
+    headers: {
+      authorization: `Bearer ${adminToken}`,
+    },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 400);
+  assert.equal(body.message, 'Você não pode excluir sua própria conta.');
+});
+
 test('POST /admin/change-plan without token should be unauthorized', async () => {
   const response = await fetch(`${baseUrl}/admin/change-plan`, {
     method: 'POST',
@@ -1346,8 +1783,48 @@ test('GET /admin/users should return users list for admin role when DB is ready'
   const body = await response.json();
 
   assert.equal(response.status, 200);
-  assert.ok(Array.isArray(body));
-  assert.ok(body.some((listedUser) => listedUser.email === user.email));
+  assert.ok(Array.isArray(body.items));
+  assert.ok(typeof body.total === 'number');
+  assert.ok(typeof body.totalPages === 'number');
+  assert.ok(body.items.every((listedUser) => typeof listedUser.hasGoogleApiKey === 'boolean'));
+  assert.ok(body.items.every((listedUser) => listedUser.googleApiKey === undefined));
+  assert.ok(body.items.some((listedUser) => listedUser.email === user.email));
+});
+
+test('GET /admin/users should filter by query parameter q when DB is ready', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const unique = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const targetFragment = `search-target-${unique}`;
+  const { user: targetUser } = await createAuthUser(`integration-admin-${targetFragment}`, {
+    withApiKey: false,
+  });
+  const { user: otherUser } = await createAuthUser(`integration-admin-search-other-${unique}`, {
+    withApiKey: false,
+  });
+
+  const adminToken = signJwt({
+    id: 'synthetic-admin-id',
+    role: 'ADMIN',
+    iat: Math.floor(Date.now() / 1000),
+  });
+
+  const response = await fetch(
+    `${baseUrl}/admin/users?q=${encodeURIComponent(targetFragment.toUpperCase())}&page=1&limit=80`,
+    {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+      },
+    }
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.ok(Array.isArray(body.items));
+  assert.equal(body.q, targetFragment.toUpperCase());
+  assert.ok(body.items.some((listedUser) => listedUser.email === targetUser.email));
+  assert.ok(!body.items.some((listedUser) => listedUser.email === otherUser.email));
 });
 
 test('POST /admin/change-plan should update user plan for admin role when DB is ready', async (t) => {
@@ -1386,9 +1863,9 @@ test('POST /admin/change-plan should update user plan for admin role when DB is 
   const usersBody = await usersResponse.json();
 
   assert.equal(usersResponse.status, 200);
-  assert.ok(Array.isArray(usersBody));
+  assert.ok(Array.isArray(usersBody.items));
 
-  const updatedUser = usersBody.find((listedUser) => listedUser.email === user.email);
+  const updatedUser = usersBody.items.find((listedUser) => listedUser.email === user.email);
   assert.ok(updatedUser);
   assert.equal(updatedUser.plan, 'PLAN_3_MONTHS');
   assert.equal(updatedUser.status, 'ACTIVE');
@@ -1631,7 +2108,7 @@ test('POST /storyboard/generate/start should return 404 when authenticated user 
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
   const token = signJwt({
-    id: `missing-user-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+    id: randomUUID(),
     role: 'USER',
     iat: Math.floor(Date.now() / 1000),
   });
@@ -1780,7 +2257,7 @@ test('POST /storyboard/generate/start should return 403 for project owned by ano
   assert.ok(body.error || body.message);
 });
 
-test('POST /storyboard/generate/start should allow ADMIN for project owned by another user', async (t) => {
+test('POST /storyboard/generate/start should deny ADMIN for project owned by another user', async (t) => {
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
   const owner = await createAuthUser('integration-start-project-admin-owner');
@@ -1806,29 +2283,8 @@ test('POST /storyboard/generate/start should allow ADMIN for project owned by an
   });
   const body = await response.json();
 
-  assert.equal(response.status, 200);
-  assert.ok(body.jobId);
-  assert.equal(body.projectId, project.id);
-
-  const jobResult = await waitForJobResult(adminToken, body.jobId);
-  assert.equal(jobResult.status, 200);
-  assert.equal(jobResult.body.status, 'completed');
-  assert.equal(jobResult.body.projectId, project.id);
-  assert.ok(Array.isArray(jobResult.body.scenes));
-  assert.ok(jobResult.body.scenes.length > 0);
-
-  const ownerGetResponse = await fetch(`${baseUrl}/projects/${project.id}`, {
-    method: 'GET',
-    headers: {
-      authorization: `Bearer ${owner.token}`,
-    },
-  });
-  const ownerProject = await ownerGetResponse.json();
-
-  assert.equal(ownerGetResponse.status, 200);
-  assert.equal(ownerProject.id, project.id);
-  assert.equal(ownerProject.title, 'Projeto Atualizado por Admin no Start');
-  assert.equal(ownerProject.status, 'COMPLETED');
+  assert.equal(response.status, 403);
+  assert.ok(body.error || body.message);
 });
 
 test('POST /storyboard/generate should return 400 for missing required fields', async () => {
@@ -2072,19 +2528,21 @@ test('authenticated user should list only own projects when DB is ready', async 
   assert.ok(!projects.some((project) => project.id === projectB.id));
 });
 
-test('admin should list projects from different users when DB is ready', async (t) => {
+test('admin should list only own projects when DB is ready', async (t) => {
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
   const userA = await createAuthUser('integration-admin-list-a');
   const userB = await createAuthUser('integration-admin-list-b');
+  const adminUser = await createAuthUser('integration-admin-list-self');
   const adminToken = signJwt({
-    id: 'synthetic-admin-id',
+    id: adminUser.user.id,
     role: 'ADMIN',
     iat: Math.floor(Date.now() / 1000),
   });
 
   const projectA = await createProject(userA.token, { title: 'Projeto Admin Lista A' });
   const projectB = await createProject(userB.token, { title: 'Projeto Admin Lista B' });
+  const projectAdmin = await createProject(adminUser.token, { title: 'Projeto Admin Lista Próprio' });
 
   const listProjectsResponse = await fetch(`${baseUrl}/projects`, {
     method: 'GET',
@@ -2096,8 +2554,9 @@ test('admin should list projects from different users when DB is ready', async (
 
   assert.equal(listProjectsResponse.status, 200);
   assert.ok(Array.isArray(projects));
-  assert.ok(projects.some((project) => project.id === projectA.id && project.userId === userA.user.id));
-  assert.ok(projects.some((project) => project.id === projectB.id && project.userId === userB.user.id));
+  assert.ok(projects.some((project) => project.id === projectAdmin.id && project.userId === adminUser.user.id));
+  assert.ok(!projects.some((project) => project.id === projectA.id && project.userId === userA.user.id));
+  assert.ok(!projects.some((project) => project.id === projectB.id && project.userId === userB.user.id));
 });
 
 test('authenticated user should update project fields when DB is ready', async (t) => {
@@ -2236,7 +2695,7 @@ test('user should not delete project from another user when DB is ready', async 
   assert.equal(ownerGetBody.id, project.id);
 });
 
-test('admin should read and update project from another user when DB is ready', async (t) => {
+test('admin should not read and update project from another user when DB is ready', async (t) => {
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
   const owner = await createAuthUser('integration-admin-read-update-owner');
@@ -2255,9 +2714,8 @@ test('admin should read and update project from another user when DB is ready', 
   });
   const adminGetBody = await adminGetResponse.json();
 
-  assert.equal(adminGetResponse.status, 200);
-  assert.equal(adminGetBody.id, project.id);
-  assert.equal(adminGetBody.userId, owner.user.id);
+  assert.equal(adminGetResponse.status, 403);
+  assert.ok(adminGetBody.error || adminGetBody.message);
 
   const adminUpdateResponse = await fetch(`${baseUrl}/projects/${project.id}`, {
     method: 'PUT',
@@ -2269,9 +2727,8 @@ test('admin should read and update project from another user when DB is ready', 
   });
   const adminUpdateBody = await adminUpdateResponse.json();
 
-  assert.equal(adminUpdateResponse.status, 200);
-  assert.equal(adminUpdateBody.id, project.id);
-  assert.equal(adminUpdateBody.title, 'Projeto Atualizado por Admin');
+  assert.equal(adminUpdateResponse.status, 403);
+  assert.ok(adminUpdateBody.error || adminUpdateBody.message);
 
   const ownerGetResponse = await fetch(`${baseUrl}/projects/${project.id}`, {
     method: 'GET',
@@ -2282,10 +2739,10 @@ test('admin should read and update project from another user when DB is ready', 
   const ownerGetBody = await ownerGetResponse.json();
 
   assert.equal(ownerGetResponse.status, 200);
-  assert.equal(ownerGetBody.title, 'Projeto Atualizado por Admin');
+  assert.equal(ownerGetBody.title, 'Projeto Privado Admin Edit');
 });
 
-test('admin should delete project from another user when DB is ready', async (t) => {
+test('admin should not delete project from another user when DB is ready', async (t) => {
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
   const owner = await createAuthUser('integration-admin-delete-owner');
@@ -2304,10 +2761,8 @@ test('admin should delete project from another user when DB is ready', async (t)
   });
   const adminDeleteBody = await adminDeleteResponse.json();
 
-  assert.equal(adminDeleteResponse.status, 200);
-  assert.equal(adminDeleteBody.success, true);
-  assert.equal(adminDeleteBody.error, undefined);
-  assert.equal(adminDeleteBody.message, undefined);
+  assert.equal(adminDeleteResponse.status, 403);
+  assert.ok(adminDeleteBody.error || adminDeleteBody.message);
 
   const ownerGetResponse = await fetch(`${baseUrl}/projects/${project.id}`, {
     method: 'GET',
@@ -2317,8 +2772,8 @@ test('admin should delete project from another user when DB is ready', async (t)
   });
   const ownerGetBody = await ownerGetResponse.json();
 
-  assert.equal(ownerGetResponse.status, 404);
-  assert.ok(ownerGetBody.error);
+  assert.equal(ownerGetResponse.status, 200);
+  assert.equal(ownerGetBody.id, project.id);
 });
 
 test('storyboard generate start should reuse provided projectId when project exists', async (t) => {
@@ -2851,7 +3306,7 @@ test('storyboard events stream should deny access for another user', async (t) =
   assert.ok(forbiddenBody.error);
 });
 
-test('storyboard events stream should allow access for admin user', async (t) => {
+test('storyboard events stream should deny access for admin user', async (t) => {
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
   const owner = await createAuthUser('integration-sse-admin-owner');
@@ -2874,15 +3329,16 @@ test('storyboard events stream should allow access for admin user', async (t) =>
   assert.equal(startResponse.status, 200);
   assert.ok(startBody.jobId);
 
-  const events = await collectSseEvents(adminToken, startBody.jobId);
-  assert.ok(events.length >= 2);
-  assert.ok(events.some((evt) => evt.event === 'progress'));
-  assert.ok(events.some((evt) => evt.event === 'completed'));
+  const forbiddenResponse = await fetch(`${baseUrl}/storyboard/jobs/${startBody.jobId}/events`, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${adminToken}`,
+    },
+  });
+  const forbiddenBody = await forbiddenResponse.json();
 
-  const completed = events.find((evt) => evt.event === 'completed');
-  assert.ok(completed);
-  assert.equal(completed.data.projectId, startBody.projectId);
-  assert.equal(completed.data.status, 'completed');
+  assert.equal(forbiddenResponse.status, 403);
+  assert.ok(forbiddenBody.error || forbiddenBody.message);
 });
 
 test('storyboard events stream should require auth token', async (t) => {
@@ -2942,7 +3398,7 @@ test('storyboard job result should deny access for another user', async (t) => {
   assert.ok(forbiddenBody.error);
 });
 
-test('storyboard job result should allow access for admin user', async (t) => {
+test('storyboard job result should deny access for admin user', async (t) => {
   if (!databaseReady) t.skip('Database not ready in this environment.');
 
   const owner = await createAuthUser('integration-result-admin-owner');
@@ -2968,11 +3424,8 @@ test('storyboard job result should allow access for admin user', async (t) => {
   assert.ok(startBody.jobId);
 
   const jobResult = await waitForJobResult(adminToken, startBody.jobId);
-  assert.equal(jobResult.status, 200);
-  assert.equal(jobResult.body.projectId, startBody.projectId);
-  assert.equal(jobResult.body.status, 'completed');
-  assert.ok(Array.isArray(jobResult.body.scenes));
-  assert.ok(jobResult.body.scenes.length > 0);
+  assert.equal(jobResult.status, 403);
+  assert.ok(jobResult.body.error || jobResult.body.message);
 });
 
 test('storyboard job result should require auth token', async (t) => {
@@ -3177,4 +3630,577 @@ test('storyboard regenerate-image should deny expired user', async (t) => {
 
   assert.equal(forbiddenResponse.status, 403);
   assert.equal(forbiddenBody.error, geminiPermissionDeniedMessage);
+});
+
+test('video clips pipeline should render none and ken burns with and without audio', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { user, token } = await createAuthUser('integration-video-clips', { withApiKey: false });
+  await updateUserStatus(user.id, 'ACTIVE');
+
+  const project = await createProject(token, { title: 'Projeto integração vídeo clips' });
+  const scenesForPersistence = [
+    {
+      sceneNumber: 1,
+      narration: 'Cena 1',
+      duration: '00:00.80',
+      durationSeconds: 0.8,
+      visualDescription: 'Cena de teste 1',
+      imageUrl: testImageDataUrl,
+      motionEffect: 'none',
+    },
+    {
+      sceneNumber: 2,
+      narration: 'Cena 2',
+      duration: '00:01.00',
+      durationSeconds: 1.0,
+      visualDescription: 'Cena de teste 2',
+      imageUrl: testImageDataUrl,
+      motionEffect: 'ken_burns_classic',
+    },
+  ];
+
+  const persistResponse = await fetch(`${baseUrl}/projects/${project.id}`, {
+    method: 'PUT',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      resultJson: {
+        scenes: scenesForPersistence,
+      },
+    }),
+  });
+  const persistBody = await persistResponse.json();
+  assert.equal(persistResponse.status, 200);
+  assert.equal(Array.isArray(persistBody?.resultJson?.scenes), true);
+
+  const reopenResponse = await fetch(`${baseUrl}/projects/${project.id}`, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${token}`,
+    },
+  });
+  const reopenBody = await reopenResponse.json();
+
+  assert.equal(reopenResponse.status, 200);
+  assert.equal(Array.isArray(reopenBody?.resultJson?.scenes), true);
+  assert.equal(reopenBody.resultJson.scenes.length, 2);
+  assert.equal(reopenBody.resultJson.scenes[0].motionEffect, 'none');
+  assert.equal(reopenBody.resultJson.scenes[1].motionEffect, 'ken_burns_classic');
+
+  const scenarios = [
+    {
+      label: 'none_without_audio',
+      motionEffect: 'none',
+      withAudio: false,
+      expectedReusedClipCount: 0,
+    },
+    {
+      label: 'kenburns_without_audio',
+      motionEffect: 'ken_burns_classic',
+      withAudio: false,
+      expectedReusedClipCount: 0,
+    },
+    {
+      label: 'none_with_audio',
+      motionEffect: 'none',
+      withAudio: true,
+      expectedReusedClipCount: 2,
+    },
+    {
+      label: 'kenburns_with_audio',
+      motionEffect: 'ken_burns_classic',
+      withAudio: true,
+      expectedReusedClipCount: 2,
+    },
+  ];
+
+  const renderScenes = [
+    {
+      sceneNumber: 1,
+      durationSeconds: 0.8,
+      imageUrl: testImageDataUrl,
+    },
+    {
+      sceneNumber: 2,
+      durationSeconds: 1.0,
+      imageUrl: testImageDataUrl,
+    },
+  ];
+  const expectedTimelineDurationSeconds = renderScenes.reduce((sum, scene) => {
+    const frameCount = Math.max(2, Math.round(scene.durationSeconds * 25));
+    return sum + frameCount / 25;
+  }, 0);
+
+  for (const scenario of scenarios) {
+    const startResponse = await fetch(`${baseUrl}/video/render/start`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        projectId: project.id,
+        pipeline: 'clips',
+        fps: 25,
+        resolution: '720p',
+        motionEffect: scenario.motionEffect,
+        audioDataUrl: scenario.withAudio ? buildSilentWavDataUrl(1.2) : undefined,
+        scenes: renderScenes.map((scene) => ({
+          ...scene,
+          motionEffect: scenario.motionEffect,
+        })),
+      }),
+    });
+    const startBody = await startResponse.json();
+
+    assert.equal(startResponse.status, 200, `${scenario.label}: start status inválido`);
+    assert.equal(startBody.status, 'running', `${scenario.label}: start status inválido`);
+    assert.ok(startBody.jobId, `${scenario.label}: jobId ausente`);
+
+    const jobResult = await waitForVideoJobResult(token, startBody.jobId);
+    assert.equal(jobResult.status, 200, `${scenario.label}: resultado final inválido`);
+    assert.equal(jobResult.body?.status, 'completed', `${scenario.label}: job não completou`);
+    assert.ok(
+      jobResult.body?.downloadPath || jobResult.body?.downloadUrl,
+      `${scenario.label}: resultado sem downloadPath/downloadUrl`
+    );
+
+    const downloadUrl = resolveVideoDownloadUrl(jobResult.body);
+    const downloadResponse = await fetch(downloadUrl, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    assert.equal(downloadResponse.status, 200, `${scenario.label}: download falhou`);
+    const downloadContentType = downloadResponse.headers.get('content-type') || '';
+    assert.equal(
+      downloadContentType.includes('video/mp4'),
+      true,
+      `${scenario.label}: content-type inválido`
+    );
+    const downloadedBytes = Buffer.from(await downloadResponse.arrayBuffer());
+    assert.ok(downloadedBytes.length > 0, `${scenario.label}: arquivo de vídeo vazio`);
+
+    const persistedJob = await prisma.processingJob.findUnique({
+      where: { id: startBody.jobId },
+      select: {
+        status: true,
+        resultJson: true,
+        error: true,
+      },
+    });
+
+    assert.ok(persistedJob, `${scenario.label}: job não encontrado em banco`);
+    assert.equal(persistedJob.status, 'COMPLETED', `${scenario.label}: status de job inválido`);
+    assert.equal(persistedJob.error, null, `${scenario.label}: job persistido com erro`);
+
+    const persistedResult = persistedJob.resultJson || {};
+    assert.equal(persistedResult.pipeline, 'clips', `${scenario.label}: pipeline inválido`);
+    assert.equal(
+      persistedResult.clipCount,
+      renderScenes.length,
+      `${scenario.label}: clipCount inválido`
+    );
+    assert.equal(
+      persistedResult.reusedClipCount,
+      scenario.expectedReusedClipCount,
+      `${scenario.label}: reusedClipCount inválido`
+    );
+    assert.equal(
+      typeof persistedResult.compositionId,
+      'string',
+      `${scenario.label}: compositionId ausente`
+    );
+
+    const composition = await prisma.videoComposition.findUnique({
+      where: { id: persistedResult.compositionId },
+      select: {
+        status: true,
+        filePath: true,
+        audioHash: true,
+        durationSeconds: true,
+      },
+    });
+
+    assert.ok(composition, `${scenario.label}: composição não encontrada`);
+    assert.equal(composition.status, 'READY', `${scenario.label}: composição não finalizou READY`);
+    assert.ok(
+      typeof composition.filePath === 'string' && composition.filePath.length > 0,
+      `${scenario.label}: composição sem filePath`
+    );
+    await fs.access(composition.filePath);
+    assert.equal(
+      typeof composition.durationSeconds === 'number',
+      true,
+      `${scenario.label}: composição sem duração`
+    );
+    assert.equal(
+      composition.durationSeconds >= expectedTimelineDurationSeconds - 0.05 &&
+        composition.durationSeconds <= expectedTimelineDurationSeconds + 0.05,
+      true,
+      `${scenario.label}: duração inesperada (${composition.durationSeconds})`
+    );
+
+    if (scenario.withAudio) {
+      assert.equal(
+        typeof composition.audioHash === 'string' && composition.audioHash.length > 0,
+        true,
+        `${scenario.label}: composição com áudio sem hash`
+      );
+    } else {
+      assert.equal(composition.audioHash, null, `${scenario.label}: áudio inesperado`);
+    }
+  }
+
+  const projectClipAssetsCount = await prisma.videoClipAsset.count({
+    where: {
+      projectId: project.id,
+    },
+  });
+  const projectCompositionsCount = await prisma.videoComposition.count({
+    where: {
+      projectId: project.id,
+    },
+  });
+
+  assert.equal(projectClipAssetsCount, 4);
+  assert.equal(projectCompositionsCount, 4);
+});
+
+test('video clips pipeline should respect output modes for video and clips downloads', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { user, token } = await createAuthUser('integration-video-output-modes', { withApiKey: false });
+  await updateUserStatus(user.id, 'ACTIVE');
+
+  const outputScenarios = [
+    {
+      outputMode: 'video_only',
+      expectVideo: true,
+      expectClips: false,
+    },
+    {
+      outputMode: 'clips_only',
+      expectVideo: false,
+      expectClips: true,
+    },
+    {
+      outputMode: 'video_and_clips',
+      expectVideo: true,
+      expectClips: true,
+    },
+  ];
+
+  for (const scenario of outputScenarios) {
+    const startResponse = await fetch(`${baseUrl}/video/render/start`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        pipeline: 'clips',
+        outputMode: scenario.outputMode,
+        fps: 25,
+        resolution: '720p',
+        motionEffect: 'none',
+        scenes: [
+          {
+            sceneNumber: 1,
+            durationSeconds: 0.8,
+            imageUrl: testImageDataUrl,
+            motionEffect: 'none',
+          },
+          {
+            sceneNumber: 2,
+            durationSeconds: 0.8,
+            imageUrl: testImageDataUrl,
+            motionEffect: 'ken_burns_classic',
+          },
+        ],
+      }),
+    });
+    const startBody = await startResponse.json();
+
+    assert.equal(startResponse.status, 200, `${scenario.outputMode}: start status inválido`);
+    assert.equal(startBody.status, 'running', `${scenario.outputMode}: start status inválido`);
+    assert.ok(startBody.jobId, `${scenario.outputMode}: jobId ausente`);
+
+    const jobResult = await waitForVideoJobResult(token, startBody.jobId);
+    assert.equal(jobResult.status, 200, `${scenario.outputMode}: resultado final inválido`);
+    assert.equal(jobResult.body?.status, 'completed', `${scenario.outputMode}: job não completou`);
+    assert.equal(jobResult.body?.outputMode, scenario.outputMode, `${scenario.outputMode}: outputMode inválido`);
+
+    const videoOutput = jobResult.body?.outputs?.video || null;
+    const clipsOutput = jobResult.body?.outputs?.clips || null;
+    assert.equal(
+      Boolean(videoOutput?.available),
+      scenario.expectVideo,
+      `${scenario.outputMode}: disponibilidade de vídeo inválida`
+    );
+    assert.equal(
+      Boolean(clipsOutput?.available),
+      scenario.expectClips,
+      `${scenario.outputMode}: disponibilidade de clipes inválida`
+    );
+
+    if (scenario.expectVideo) {
+      const videoDownloadUrl = resolveOutputDownloadUrl(
+        videoOutput || {
+          downloadPath: jobResult.body?.downloadPath,
+          downloadToken: jobResult.body?.downloadToken,
+          downloadUrl: jobResult.body?.downloadUrl,
+        },
+        jobResult.body?.downloadToken
+      );
+      const videoDownloadResponse = await fetch(videoDownloadUrl, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+      assert.equal(videoDownloadResponse.status, 200, `${scenario.outputMode}: download de vídeo falhou`);
+      const videoContentType = videoDownloadResponse.headers.get('content-type') || '';
+      assert.equal(
+        videoContentType.includes('video/mp4'),
+        true,
+        `${scenario.outputMode}: content-type de vídeo inválido`
+      );
+      const videoBytes = Buffer.from(await videoDownloadResponse.arrayBuffer());
+      assert.ok(videoBytes.length > 0, `${scenario.outputMode}: arquivo de vídeo vazio`);
+    } else {
+      assert.ok(typeof jobResult.body?.downloadToken === 'string' && jobResult.body.downloadToken.length > 0);
+      const blockedVideoResponse = await fetch(
+        `${baseUrl}/video/jobs/${startBody.jobId}/download?token=${encodeURIComponent(jobResult.body.downloadToken)}`,
+        {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      const blockedVideoBody = await blockedVideoResponse.json().catch(() => ({}));
+      assert.equal(blockedVideoResponse.status, 409, `${scenario.outputMode}: vídeo deveria estar bloqueado`);
+      assert.equal(
+        blockedVideoBody.error,
+        'Este job não expõe vídeo para download.',
+        `${scenario.outputMode}: mensagem de bloqueio de vídeo inválida`
+      );
+    }
+
+    if (scenario.expectClips) {
+      const clipsDownloadUrl = resolveOutputDownloadUrl(clipsOutput, jobResult.body?.downloadToken);
+      const clipsDownloadResponse = await fetch(clipsDownloadUrl, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+      assert.equal(clipsDownloadResponse.status, 200, `${scenario.outputMode}: download de clipes falhou`);
+      const clipsContentType = clipsDownloadResponse.headers.get('content-type') || '';
+      assert.equal(
+        clipsContentType.includes('application/zip'),
+        true,
+        `${scenario.outputMode}: content-type de clipes inválido`
+      );
+      const clipsBytes = Buffer.from(await clipsDownloadResponse.arrayBuffer());
+      if (clipsBytes.length === 0) {
+        throw new Error(
+          `${scenario.outputMode}: zip de clipes vazio; status=${clipsDownloadResponse.status}; ` +
+            `content-type=${clipsContentType}; content-length=${clipsDownloadResponse.headers.get('content-length') || 'n/a'}; ` +
+            `downloadUrl=${clipsDownloadUrl}; clipsOutput=${JSON.stringify(clipsOutput)}`
+        );
+      }
+      assert.equal(clipsBytes[0], 0x50, `${scenario.outputMode}: assinatura ZIP inválida`);
+      assert.equal(clipsBytes[1], 0x4b, `${scenario.outputMode}: assinatura ZIP inválida`);
+    } else {
+      assert.ok(typeof jobResult.body?.downloadToken === 'string' && jobResult.body.downloadToken.length > 0);
+      const blockedClipsResponse = await fetch(
+        `${baseUrl}/video/jobs/${startBody.jobId}/clips/download?token=${encodeURIComponent(jobResult.body.downloadToken)}`,
+        {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      const blockedClipsBody = await blockedClipsResponse.json().catch(() => ({}));
+      assert.equal(blockedClipsResponse.status, 409, `${scenario.outputMode}: clipes deveriam estar bloqueados`);
+      assert.equal(
+        blockedClipsBody.error,
+        'Este job não expõe clipes para download.',
+        `${scenario.outputMode}: mensagem de bloqueio de clipes inválida`
+      );
+    }
+  }
+});
+
+test('video legacy pipeline should accept non-clip motion effects without rejecting payload', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { user, token } = await createAuthUser('integration-video-legacy', { withApiKey: false });
+  await updateUserStatus(user.id, 'ACTIVE');
+  const logsStartIndex = serverLogs.length;
+
+  const legacyScenes = [
+    {
+      sceneNumber: 1,
+      durationSeconds: 0.8,
+      imageUrl: testImageDataUrl,
+      motionEffect: 'zoom_in',
+    },
+    {
+      sceneNumber: 2,
+      durationSeconds: 0.9,
+      imageUrl: testImageDataUrl,
+      motionEffect: 'organic',
+    },
+  ];
+
+  const startResponse = await fetch(`${baseUrl}/video/render/start`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      pipeline: 'legacy',
+      fps: 25,
+      resolution: '720p',
+      motionEffect: 'zoom_in',
+      scenes: legacyScenes,
+    }),
+  });
+  const startBody = await startResponse.json();
+
+  assert.equal(startResponse.status, 200);
+  assert.equal(startBody.status, 'running');
+  assert.ok(startBody.jobId);
+
+  const jobResult = await waitForVideoJobResult(token, startBody.jobId);
+  assert.equal(jobResult.status, 200);
+  assert.equal(jobResult.body?.status, 'completed');
+  assert.ok(jobResult.body?.downloadPath || jobResult.body?.downloadUrl);
+
+  const renderPlanLogs = await waitForServerLogPattern(
+    '"msg":"video_render_duration_plan"',
+    logsStartIndex
+  );
+  assert.equal(renderPlanLogs.includes(`"job_id":"${startBody.jobId}"`), true);
+  assert.equal(renderPlanLogs.includes('"motionEffect":"zoom_in"'), true);
+  assert.equal(renderPlanLogs.includes('"motionEffect":"organic"'), true);
+
+  const durationCheckLogs = await waitForServerLogPattern(
+    '"msg":"video_render_duration_check"',
+    logsStartIndex
+  );
+  assert.equal(durationCheckLogs.includes(`"job_id":"${startBody.jobId}"`), true);
+  assert.equal(durationCheckLogs.includes('"expected_fps":25'), true);
+
+  const downloadUrl = resolveVideoDownloadUrl(jobResult.body);
+  const downloadResponse = await fetch(downloadUrl, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${token}`,
+    },
+  });
+
+  assert.equal(downloadResponse.status, 200);
+  const downloadContentType = downloadResponse.headers.get('content-type') || '';
+  assert.equal(downloadContentType.includes('video/mp4'), true);
+  const downloadedBytes = Buffer.from(await downloadResponse.arrayBuffer());
+  assert.ok(downloadedBytes.length > 0);
+
+  const persistedJob = await prisma.processingJob.findUnique({
+    where: { id: startBody.jobId },
+    select: {
+      status: true,
+      error: true,
+      payloadJson: true,
+      resultJson: true,
+    },
+  });
+
+  assert.ok(persistedJob);
+  assert.equal(persistedJob.status, 'COMPLETED');
+  assert.equal(persistedJob.error, null);
+
+  const persistedPayload = persistedJob.payloadJson || {};
+  assert.equal(persistedPayload.pipeline, 'legacy');
+  assert.equal(persistedPayload.motionEffect, 'zoom_in');
+  assert.equal(Array.isArray(persistedPayload.scenes), true);
+  assert.equal(persistedPayload.scenes[0].motionEffect, 'zoom_in');
+  assert.equal(persistedPayload.scenes[1].motionEffect, 'organic');
+
+  const persistedResult = persistedJob.resultJson || {};
+  assert.equal(persistedResult.pipeline, 'legacy');
+  assert.equal('clipCount' in persistedResult, false);
+  assert.equal('compositionId' in persistedResult, false);
+});
+
+test('video legacy pipeline should keep timeline duration when audio is shorter', async (t) => {
+  if (!databaseReady) t.skip('Database not ready in this environment.');
+
+  const { user, token } = await createAuthUser('integration-video-legacy-audio', {
+    withApiKey: false,
+  });
+  await updateUserStatus(user.id, 'ACTIVE');
+
+  const startResponse = await fetch(`${baseUrl}/video/render/start`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      pipeline: 'legacy',
+      fps: 25,
+      resolution: '720p',
+      motionEffect: 'zoom_in',
+      audioDataUrl: buildSilentWavDataUrl(1.2),
+      scenes: [
+        {
+          sceneNumber: 1,
+          durationSeconds: 0.8,
+          imageUrl: testImageDataUrl,
+          motionEffect: 'zoom_in',
+        },
+        {
+          sceneNumber: 2,
+          durationSeconds: 1.0,
+          imageUrl: testImageDataUrl,
+          motionEffect: 'organic',
+        },
+      ],
+    }),
+  });
+  const startBody = await startResponse.json();
+
+  assert.equal(startResponse.status, 200);
+  assert.equal(startBody.status, 'running');
+  assert.ok(startBody.jobId);
+
+  const jobResult = await waitForVideoJobResult(token, startBody.jobId);
+  assert.equal(jobResult.status, 200);
+  assert.equal(jobResult.body?.status, 'completed');
+  assert.ok(jobResult.body?.downloadPath || jobResult.body?.downloadUrl);
+
+  const downloadUrl = resolveVideoDownloadUrl(jobResult.body);
+  const downloadResponse = await fetch(downloadUrl, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${token}`,
+    },
+  });
+
+  assert.equal(downloadResponse.status, 200);
+  const downloadContentType = downloadResponse.headers.get('content-type') || '';
+  assert.equal(downloadContentType.includes('video/mp4'), true);
+  const downloadedBytes = Buffer.from(await downloadResponse.arrayBuffer());
+  assert.ok(downloadedBytes.length > 0);
 });

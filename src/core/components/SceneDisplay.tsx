@@ -16,7 +16,17 @@ interface SceneDisplayProps {
   onUpdateSceneImage: (sceneNumber: number, file: File) => void;
 }
 
-export function SceneDisplay({ scenes, isLoading, loadingMessage, error, onRegenerateScene, selectedScenes, onSceneSelection, onDeleteSceneImage, onUpdateSceneImage }: SceneDisplayProps) {
+export function SceneDisplay({
+  scenes,
+  isLoading,
+  loadingMessage,
+  error,
+  onRegenerateScene,
+  selectedScenes,
+  onSceneSelection,
+  onDeleteSceneImage,
+  onUpdateSceneImage,
+}: SceneDisplayProps) {
   if (isLoading) {
     return <LoadingIndicator message={loadingMessage} />;
   }

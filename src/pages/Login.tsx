@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { useNavigate, Link } from 'react-router-dom';
+import { getApiBase } from '../utils/apiBase';
 
 export function Login() {
   const [email, setEmail] = useState('');
@@ -12,7 +13,7 @@ export function Login() {
   const { login } = useAuth();
   const navigate = useNavigate();
 
-  const API_URL = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '');
+  const API_URL = getApiBase();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

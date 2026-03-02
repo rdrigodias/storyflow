@@ -1,0 +1,8 @@
+services:
+  backend:
+    environment:
+      JOB_QUEUE_MODE: "inline"
+      REDIS_URL: ""
+
+  worker:
+    profiles: ["queue"]

@@ -1,11 +1,29 @@
 
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import axios from 'axios';
+import {
+  AUTH_INVALID_EVENT,
+  clearStoredAuth,
+  isJwtExpired,
+  notifyUnauthorized,
+} from '../utils/authSession';
 
 interface User {
+  id?: string;
+  name?: string;
   email: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  instagram?: string | null;
+  avatarUrl?: string | null;
   role: 'USER' | 'ADMIN';
   status: 'PENDING' | 'ACTIVE' | 'EXPIRED' | 'BANNED';
+  plan?: string;
+  expiresAt?: string | null;
+  hasGoogleApiKey?: boolean;
+  hasTogetherApiKey?: boolean;
+  hasOpenAIApiKey?: boolean;
+  openaiModel?: string | null;
 }
 
 interface AuthContextType {
@@ -13,6 +31,7 @@ interface AuthContextType {
   token: string | null;
   login: (token: string, user: User) => void;
   logout: () => void;
+  updateUser: (partial: Partial<User>) => void;
   isAuthenticated: boolean;
 }
 
@@ -27,6 +46,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const storedUser = localStorage.getItem('user');
     
     if (storedToken && storedUser) {
+      if (isJwtExpired(storedToken)) {
+        clearStoredAuth();
+        notifyUnauthorized('Sua sessão expirou. Faça login novamente.');
+        return;
+      }
       setToken(storedToken);
       setUser(JSON.parse(storedUser));
       // Set default axios header
@@ -34,7 +58,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
+  useEffect(() => {
+    const onAuthInvalid = () => {
+      setToken(null);
+      setUser(null);
+      clearStoredAuth();
+      delete axios.defaults.headers.common['Authorization'];
+    };
+
+    window.addEventListener(AUTH_INVALID_EVENT, onAuthInvalid);
+    return () => {
+      window.removeEventListener(AUTH_INVALID_EVENT, onAuthInvalid);
+    };
+  }, []);
+
   const login = (newToken: string, newUser: User) => {
+    clearStoredAuth();
     setToken(newToken);
     setUser(newUser);
     localStorage.setItem('token', newToken);
@@ -45,13 +84,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = () => {
     setToken(null);
     setUser(null);
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
+    clearStoredAuth();
     delete axios.defaults.headers.common['Authorization'];
   };
 
+  const updateUser = (partial: Partial<User>) => {
+    setUser((current) => {
+      if (!current) return current;
+      const next = { ...current, ...partial };
+      localStorage.setItem('user', JSON.stringify(next));
+      return next;
+    });
+  };
+
   return (
-    <AuthContext.Provider value={{ user, token, login, logout, isAuthenticated: !!token }}>
+    <AuthContext.Provider value={{ user, token, login, logout, updateUser, isAuthenticated: !!token }}>
       {children}
     </AuthContext.Provider>
   );

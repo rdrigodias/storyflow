@@ -1,6 +1,13 @@
-import type { AllCharactersInfo, CharacterReference, Scene } from '../types';
+import type {
+  AllCharactersInfo,
+  CharacterReference,
+  ImageGenerationMode,
+  Scene,
+} from '../types';
+import { getApiBase } from '../../utils/apiBase';
+import { handleUnauthorizedStatus } from '../../utils/authSession';
 
-const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '');
+const API_BASE = getApiBase();
 const PROJECT_ID_STORAGE_KEY = 'storyboardProjectId';
 
 interface RequestOptions {
@@ -13,9 +20,11 @@ interface RequestWithStatus<T> {
   data: T;
 }
 
+type StoryboardJobEvent = (event: string, payload: any) => void;
+
 interface JobStartResponse {
   jobId: string;
-  projectId: string;
+  projectId?: string | null;
   status: 'running';
   message: string;
 }
@@ -26,6 +35,18 @@ interface JobResultResponse {
   message?: string;
   error?: string;
   scenes?: Scene[];
+  updates?: BatchSceneUpdate[];
+}
+
+export interface BatchSceneUpdate {
+  sceneNumber: number;
+  visualDescription: string;
+  imageUrl: string;
+}
+
+export interface GenerateStoryboardResult {
+  scenes: Scene[];
+  projectId?: string;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,16 +74,16 @@ function getAuthHeaders(includeContentType = true) {
 }
 
 async function requestWithStatus<T>(path: string, options: RequestOptions = {}): Promise<RequestWithStatus<T>> {
-  if (!API_BASE) {
-    throw new Error('VITE_API_BASE não configurado.');
-  }
-
   const method = options.method || 'POST';
   const response = await fetch(`${API_BASE}${path}`, {
     method,
     headers: getAuthHeaders(method !== 'GET'),
     body: method === 'GET' ? undefined : JSON.stringify(options.payload ?? {}),
   });
+
+  if (handleUnauthorizedStatus(response.status)) {
+    throw new Error('Sessão expirada. Faça login novamente.');
+  }
 
   const data = await response.json().catch(() => ({})) as T;
   return { status: response.status, data };
@@ -108,17 +129,35 @@ function parseSseEvent(block: string): { event: string; data: any } | null {
   }
 }
 
-async function streamStoryboardEvents(jobId: string, onProgress: (message: string) => void): Promise<void> {
-  if (!API_BASE) {
-    throw new Error('VITE_API_BASE não configurado.');
+function safeEmitStoryboardEvent(
+  onEvent: StoryboardJobEvent | undefined,
+  event: string,
+  payload: any
+) {
+  if (!onEvent) return;
+  try {
+    onEvent(event, payload);
+  } catch (error) {
+    if (import.meta.env.DEV) {
+      console.warn('[storyboard:sse] handler error', error);
+    }
   }
+}
 
+async function streamStoryboardEvents(
+  jobId: string,
+  onProgress: (message: string) => void,
+  onEvent?: StoryboardJobEvent
+): Promise<{ projectId?: string }> {
   const response = await fetch(`${API_BASE}/storyboard/jobs/${jobId}/events`, {
     method: 'GET',
     headers: getAuthHeaders(false),
   });
 
   if (!response.ok) {
+    if (handleUnauthorizedStatus(response.status)) {
+      throw new Error('Sessão expirada. Faça login novamente.');
+    }
     const data = await response.json().catch(() => ({}));
     const message = data?.error || data?.message || 'Falha ao abrir canal de progresso.';
     throw new Error(message);
@@ -136,7 +175,7 @@ async function streamStoryboardEvents(jobId: string, onProgress: (message: strin
     const { done, value } = await reader.read();
     if (done) break;
 
-    buffer += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
     let separatorIndex = buffer.indexOf('\n\n');
     while (separatorIndex >= 0) {
@@ -145,28 +184,78 @@ async function streamStoryboardEvents(jobId: string, onProgress: (message: strin
 
       const parsed = parseSseEvent(block);
       if (parsed) {
+        safeEmitStoryboardEvent(onEvent, parsed.event, parsed.data);
+
         if (parsed.data?.message) {
           onProgress(parsed.data.message);
         }
 
-        if (parsed.event === 'failed') {
+        const isFailed =
+          parsed.event === 'failed' ||
+          parsed.data?.status === 'failed' ||
+          parsed.data?.event === 'failed';
+        if (isFailed) {
           throw new Error(parsed.data?.error || parsed.data?.message || 'Falha na geração do storyboard.');
         }
 
-        if (parsed.event === 'completed') {
-          return;
+        const isCompleted =
+          parsed.event === 'completed' ||
+          parsed.event === 'result' ||
+          parsed.data?.status === 'completed' ||
+          parsed.data?.event === 'completed' ||
+          parsed.data?.event === 'result';
+        if (isCompleted) {
+          return { projectId: parsed.data?.projectId };
         }
       }
 
       separatorIndex = buffer.indexOf('\n\n');
     }
   }
+
+  return {};
 }
 
 async function waitForStoryboardResult(
   jobId: string,
-  onProgress: (message: string) => void
+  onProgress: (message: string) => void,
+  onEvent?: StoryboardJobEvent
 ): Promise<{ scenes: Scene[]; projectId?: string }> {
+  const timeoutAt = Date.now() + 60 * 60 * 1000;
+
+  while (Date.now() < timeoutAt) {
+    const { status, data } = await requestWithStatus<JobResultResponse & { error?: string; message?: string }>(
+      `/storyboard/jobs/${jobId}/result`,
+      { method: 'GET' }
+    );
+
+    if (status === 202 || data.status === 'running') {
+      safeEmitStoryboardEvent(onEvent, 'running', data);
+      if (data.message) onProgress(data.message);
+      await sleep(2000);
+      continue;
+    }
+
+    if (status >= 400 || data.status === 'failed') {
+      safeEmitStoryboardEvent(onEvent, 'failed', data);
+      throw new Error(data.error || data.message || 'Falha no processamento do storyboard.');
+    }
+
+    if (data.status === 'completed' && Array.isArray(data.scenes)) {
+      safeEmitStoryboardEvent(onEvent, 'completed', data);
+      return { scenes: data.scenes, projectId: data.projectId };
+    }
+
+    throw new Error('Resposta inválida do servidor ao obter resultado do job.');
+  }
+
+  throw new Error('Tempo limite excedido ao aguardar o resultado do storyboard.');
+}
+
+async function waitForBatchResult(
+  jobId: string,
+  onProgress: (message: string) => void
+): Promise<{ updates: BatchSceneUpdate[]; projectId?: string }> {
   const timeoutAt = Date.now() + 60 * 60 * 1000;
 
   while (Date.now() < timeoutAt) {
@@ -182,17 +271,17 @@ async function waitForStoryboardResult(
     }
 
     if (status >= 400 || data.status === 'failed') {
-      throw new Error(data.error || data.message || 'Falha no processamento do storyboard.');
+      throw new Error(data.error || data.message || 'Falha no processamento em lote.');
     }
 
-    if (data.status === 'completed' && Array.isArray(data.scenes)) {
-      return { scenes: data.scenes, projectId: data.projectId };
+    if (data.status === 'completed' && Array.isArray(data.updates)) {
+      return { updates: data.updates, projectId: data.projectId };
     }
 
-    throw new Error('Resposta inválida do servidor ao obter resultado do job.');
+    throw new Error('Resposta inválida do servidor ao obter resultado do lote.');
   }
 
-  throw new Error('Tempo limite excedido ao aguardar o resultado do storyboard.');
+  throw new Error('Tempo limite excedido ao aguardar o resultado do processamento em lote.');
 }
 
 export async function regenerateSceneImage(
@@ -201,6 +290,8 @@ export async function regenerateSceneImage(
   allCharactersInfo: AllCharactersInfo,
   imageStyle: string,
   restrictionPrompt: string,
+  imageGenerationMode: ImageGenerationMode = 'standard',
+  sceneNumber?: number,
   _apiKey: string | null = null
 ): Promise<string> {
   const data = await requestJson<{ imageUrl: string }>(
@@ -213,6 +304,8 @@ export async function regenerateSceneImage(
         allCharactersInfo,
         imageStyle,
         restrictionPrompt,
+        imageGenerationMode,
+        sceneNumber,
       },
     }
   );
@@ -234,14 +327,22 @@ export async function generateStoryboard(
   onProgress: (message: string) => void,
   delayBetweenScenes: number = 30000,
   pacing: number = 35,
-  _apiKey: string | null = null
-): Promise<Scene[]> {
+  imageGenerationMode: ImageGenerationMode = 'standard',
+  _apiKey: string | null = null,
+  onEvent?: StoryboardJobEvent
+): Promise<GenerateStoryboardResult> {
   onProgress('Iniciando geração no servidor...');
   const projectId = getStoredProjectId();
+  const characters = allCharactersInfo.map((char) => ({
+    name: char.name,
+    characteristic: char.characteristic,
+    context: char.context,
+  }));
 
   const started = await requestJson<JobStartResponse>('/storyboard/generate/start', {
     method: 'POST',
     payload: {
+      characters,
       characterReferences,
       allCharactersInfo,
       scriptOrSrtContent,
@@ -250,22 +351,111 @@ export async function generateStoryboard(
       restrictionPrompt,
       delayBetweenScenes,
       pacing,
+      imageGenerationMode,
       projectId: projectId || undefined,
     },
   });
 
   setStoredProjectId(started.projectId);
+  console.debug('[storyboard][jobStatus]', {
+    from: 'idle',
+    to: 'queued',
+    source: 'generateStoryboard:start',
+    jobId: started.jobId,
+    projectId: started.projectId ?? null,
+  });
+  safeEmitStoryboardEvent(onEvent, 'started', started);
+  if (started.message) onProgress(started.message);
+
+  let streamProjectId: string | undefined;
+  try {
+    const streamResult = await streamStoryboardEvents(started.jobId, onProgress, onEvent);
+    streamProjectId = streamResult.projectId;
+    console.debug('[storyboard][sse]', {
+      source: 'streamStoryboardEvents',
+      jobId: started.jobId,
+      projectId: streamProjectId ?? null,
+      status: 'completed_or_closed',
+    });
+  } catch (error: any) {
+    const message = error?.message || 'Canal de progresso indisponível. Continuando monitoramento...';
+    console.debug('[storyboard][sse]', {
+      source: 'streamStoryboardEvents',
+      jobId: started.jobId,
+      status: 'failed_fallback_polling',
+      message,
+    });
+    onProgress(message);
+  }
+
+  const result = await waitForStoryboardResult(started.jobId, onProgress, onEvent);
+  const resolvedProjectId = result.projectId || streamProjectId || started.projectId;
+  console.debug('[storyboard][jobStatus]', {
+    from: 'running',
+    to: 'completed',
+    source: 'waitForStoryboardResult',
+    jobId: started.jobId,
+    projectId: resolvedProjectId ?? null,
+    scenes: Array.isArray(result.scenes) ? result.scenes.length : 0,
+  });
+  setStoredProjectId(resolvedProjectId);
+  safeEmitStoryboardEvent(onEvent, 'result', {
+    status: 'completed',
+    projectId: resolvedProjectId,
+    scenes: result.scenes,
+  });
+  onProgress('Storyboard completo!');
+  return {
+    scenes: result.scenes,
+    projectId: resolvedProjectId || undefined,
+  };
+}
+
+export async function regenerateBatchScenes(
+  scenes: Array<{ sceneNumber: number; visualDescription: string }>,
+  characterReferences: CharacterReference[],
+  allCharactersInfo: AllCharactersInfo,
+  imageStyle: string,
+  restrictionPrompt: string,
+  onProgress: (message: string) => void,
+  imageGenerationMode: ImageGenerationMode = 'standard',
+  projectId?: string
+): Promise<BatchSceneUpdate[]> {
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    return [];
+  }
+
+  onProgress('Enfileirando regeneração em lote...');
+  const started = await requestJson<JobStartResponse>('/storyboard/regenerate-batch/start', {
+    method: 'POST',
+    payload: {
+      projectId: projectId || getStoredProjectId() || undefined,
+      scenes,
+      characterReferences,
+      allCharactersInfo,
+      imageStyle,
+      restrictionPrompt,
+      imageGenerationMode,
+    },
+  });
+
+  if (started.projectId) {
+    setStoredProjectId(started.projectId);
+  }
   if (started.message) onProgress(started.message);
 
   try {
     await streamStoryboardEvents(started.jobId, onProgress);
   } catch (error: any) {
-    const message = error?.message || 'Canal de progresso indisponível. Continuando monitoramento...';
+    const message =
+      error?.message || 'Canal de progresso indisponível. Continuando monitoramento...';
     onProgress(message);
   }
 
-  const result = await waitForStoryboardResult(started.jobId, onProgress);
-  setStoredProjectId(result.projectId || started.projectId);
-  onProgress('Storyboard completo!');
-  return result.scenes;
+  const result = await waitForBatchResult(started.jobId, onProgress);
+  if (result.projectId) {
+    setStoredProjectId(result.projectId);
+  }
+  onProgress('Regeneração em lote concluída.');
+  return result.updates;
 }
