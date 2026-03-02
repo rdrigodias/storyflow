@@ -1,6 +1,4 @@
 
-version: '3.8'
-
 services:
   postgres:
     image: postgres:15-alpine
@@ -13,19 +11,72 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d storyflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: storyflow_redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
   backend:
-    build: 
+    image: app-backend:latest
+    build:
       context: ./backend
       dockerfile: Dockerfile
     container_name: storyflow_backend
     ports:
       - "3001:3001"
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       DATABASE_URL: "postgresql://user:password@postgres:5432/storyflow?schema=public"
       JWT_SECRET: "change_this_secret_in_production"
+      BODY_LIMIT_MB: "${BODY_LIMIT_MB:-150}"
+      JOB_QUEUE_MODE: "bullmq"
+      REDIS_URL: "redis://redis:6379"
+      JOB_WORKER_CONCURRENCY: "2"
+    volumes:
+      - storyflow_tmp:/tmp/storyflow-video-jobs
+    restart: unless-stopped
+
+  worker:
+    image: app-backend:latest
+    container_name: storyflow_worker
+    command: ["npm", "run", "worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql://user:password@postgres:5432/storyflow?schema=public"
+      JWT_SECRET: "change_this_secret_in_production"
+      JOB_QUEUE_MODE: "bullmq"
+      REDIS_URL: "redis://redis:6379"
+      JOB_WORKER_CONCURRENCY: "2"
+    volumes:
+      - storyflow_tmp:/tmp/storyflow-video-jobs
+    restart: unless-stopped
 
 volumes:
   postgres_data:
+  redis_data:
+  storyflow_tmp:

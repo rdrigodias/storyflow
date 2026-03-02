@@ -1,4 +1,8 @@
 
+import type { SceneMotionEffect } from './motionEffect';
+
+export type ImageGenerationMode = 'standard' | 'economy' | 'economy_realistic';
+
 export interface Scene {
   sceneNumber: number;
   narration: string;
@@ -6,6 +10,7 @@ export interface Scene {
   durationSeconds: number; // Adicionado para a geração de vídeo
   visualDescription: string;
   imageUrl: string;
+  motionEffect?: SceneMotionEffect;
   isRegenerating?: boolean; // Para o feedback de UI ao regenerar
   charactersPresent?: string[]; // Adicionado para análise de roteiro
 }

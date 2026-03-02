@@ -11,6 +11,14 @@ interface SceneCardProps {
   onUpdateImage: (sceneNumber: number, file: File) => void;
 }
 
+type ClipMotionEffect = 'none' | 'ken_burns_classic';
+
+const normalizeClipMotionEffect = (value: unknown): ClipMotionEffect =>
+  value === 'ken_burns_classic' ? 'ken_burns_classic' : 'none';
+
+const getClipMotionEffectLabel = (value: ClipMotionEffect) =>
+  value === 'ken_burns_classic' ? 'Ken Burns clássico' : 'Sem efeito';
+
 const Separator = () => (
     <div className="text-center text-gray-600 text-xl tracking-[0.3em]">
         ═══════════════════════════════════════
@@ -23,8 +31,16 @@ const FooterSeparator = () => (
     </div>
 );
 
-export const SceneCard: React.FC<SceneCardProps> = ({ scene, onRegenerate, isSelected, onSelectionChange, onDeleteImage, onUpdateImage }) => {
+export const SceneCard: React.FC<SceneCardProps> = ({
+  scene,
+  onRegenerate,
+  isSelected,
+  onSelectionChange,
+  onDeleteImage,
+  onUpdateImage,
+}) => {
   const [editedDescription, setEditedDescription] = useState(scene.visualDescription);
+  const motionEffect = normalizeClipMotionEffect(scene.motionEffect);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleRegenerateClick = () => {
@@ -62,6 +78,17 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene, onRegenerate, isSel
       <div className="p-6">
         <Separator />
         <h2 className="text-center text-2xl font-bold my-3 text-gray-300">CENA {scene.sceneNumber}</h2>
+        <div className="flex justify-center mb-3">
+          <span
+            className={`inline-flex items-center rounded-full border px-3 py-1 text-[11px] font-semibold tracking-wide ${
+              motionEffect === 'ken_burns_classic'
+                ? 'border-blue-400/40 bg-blue-500/10 text-blue-200'
+                : 'border-gray-600 bg-gray-700/40 text-gray-200'
+            }`}
+          >
+            Movimento: {getClipMotionEffectLabel(motionEffect)}
+          </span>
+        </div>
         <Separator />
       </div>
 

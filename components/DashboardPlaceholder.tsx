@@ -17,7 +17,7 @@ export function DashboardPlaceholder() {
 
   const saveKey = async (key: string) => {
     const token = localStorage.getItem("token");
-    const res = await fetch(`${API_BASE}/user/apikey`, {
+    const res = await fetch(`${API_BASE}/user/api-key`, {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
@@ -64,10 +64,7 @@ export function DashboardPlaceholder() {
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         canClose={hasKey}
-        onSave={(key) => {
-          // ApiKeyModal espera sync, então fazemos async com wrapper
-          saveKey(key).catch((e) => alert(e.message));
-        }}
+        onSave={saveKey}
       />
     </div>
   );

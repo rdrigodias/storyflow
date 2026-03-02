@@ -2,7 +2,9 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import { AuthProvider } from './src/context/AuthContext';
+import { UIProvider } from './src/context/UIContext';
 import App from './src/App';
+import './index.css';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -13,9 +15,11 @@ const root = ReactDOM.createRoot(rootElement);
 root.render(
   <React.StrictMode>
     <AuthProvider>
-      <BrowserRouter>
-        <App />
-      </BrowserRouter>
+      <UIProvider>
+        <BrowserRouter>
+          <App />
+        </BrowserRouter>
+      </UIProvider>
     </AuthProvider>
   </React.StrictMode>
 );

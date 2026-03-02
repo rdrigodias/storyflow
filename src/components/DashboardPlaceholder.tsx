@@ -1,15 +1,17 @@
 import React, { useState } from "react";
 import { Header } from "./Header";
 import { ApiKeyModal } from "./ApiKeyModal";
+import { getApiBase } from "../utils/apiBase";
+import { handleUnauthorizedStatus } from "../utils/authSession";
 
-const API_BASE = import.meta.env.VITE_API_BASE;
+const API_BASE = getApiBase();
 
 export function DashboardPlaceholder() {
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   const saveKey = async (key: string) => {
     const token = localStorage.getItem("token");
-    const res = await fetch(`${API_BASE}/user/apikey`, {
+    const res = await fetch(`${API_BASE}/user/api-key`, {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",
@@ -21,6 +23,9 @@ export function DashboardPlaceholder() {
     const data = await res.json().catch(() => ({}));
 
     if (!res.ok) {
+      if (handleUnauthorizedStatus(res.status)) {
+        throw new Error("Sessão expirada. Faça login novamente.");
+      }
       const msg = (data && (data.error || data.message)) || "Falha ao salvar API Key";
       throw new Error(msg);
     }
